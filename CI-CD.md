@@ -45,6 +45,7 @@ cat yoho-deploy       # 全文粘贴为 DEPLOY_SSH_KEY
 - push 到 `main` 后，`Deploy` 工作流先复用 CI 跑测试，测试挂了就不会部署。
 - 代码通过 `tar | ssh tar -x` 管道直接解包到 `DEPLOY_PATH`，服务器上只需要系统自带的 `tar` 和 `ssh`，不需要 rsync。
 - `.git`、`node_modules`、`__pycache__`、`.venv` 不会被推送。
+- pr-bot 自动合并的 PR 同样会触发部署：合并成功后 pr-bot 会显式派发 Deploy 工作流（GITHUB_TOKEN 产生的 push 不会触发其他工作流，靠 push 事件会漏掉）。
 - 服务器目录属主要保证部署用户可写；`/opt/yoho-oj` 默认需要 root 或 sudo 权限，可把 `DEPLOY_PATH` 改成该用户家目录下的路径。
 
 ## 五、本地提交这些文件
