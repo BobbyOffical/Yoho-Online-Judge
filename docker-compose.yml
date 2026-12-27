@@ -1,0 +1,20 @@
+services:
+  yoho:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "${YOHO_PORT:-3000}:3000"
+    environment:
+      HOST: 0.0.0.0
+      PORT: 3000
+      YOHO_DATA: /data
+      YOHO_MODEL_ENDPOINT: ${YOHO_MODEL_ENDPOINT:-}
+      YOHO_MODEL_NAME: ${YOHO_MODEL_NAME:-}
+      YOHO_MODEL_KEY: ${YOHO_MODEL_KEY:-}
+      YOHO_JUDGE_URL: ${YOHO_JUDGE_URL:-}
+      YOHO_JUDGE_TOKEN: ${YOHO_JUDGE_TOKEN:-}
+      YOHO_AGENT_ENABLED: ${YOHO_AGENT_ENABLED:-0}
+      YOHO_AGENT_AUTO_APPROVE: ${YOHO_AGENT_AUTO_APPROVE:-0}
+      YOHO_COOKIE_SECURE: ${YOHO_COOKIE_SECURE:-0}
+    volumes:
+      - ./data:/data
