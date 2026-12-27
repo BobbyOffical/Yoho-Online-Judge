@@ -9,45 +9,56 @@ on:
     types: [completed]
 
 permissions:
-  pull-requests: write
-  contents: write
+  actions: read          # 读取 workflow run 对象（其 pull_requests 字段列出关联 PR）
+  pull-requests: write   # 合并 / 关闭 PR
+  contents: write        # 合并提交、删除头分支
 
 jobs:
   decide:
     name: 处理 PR
     runs-on: ubuntu-latest
-    # 只处理由 PR 触发的 CI 运行；手动触发/部署复用的运行没有 PR，直接跳过
+    # 只处理由 PR 触发的 CI 运行；部署复用（workflow_call）等运行没有 PR，跳过
     if: ${{ github.event.workflow_run.event == 'pull_request' }}
     steps:
       - name: 合并或关闭 PR
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
+          GH_REPO: ${{ github.repository }}
           RUN_ID: ${{ github.event.workflow_run.id }}
           CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           MERGE_METHOD: ${{ vars.MERGE_METHOD || 'squash' }}
         run: |
-          set -euo pipefail
+          set -uo pipefail
 
-          # 找到这次 CI 运行对应的 PR
-          prs=$(gh api "repos/$REPO/actions/runs/$RUN_ID/pulls" --jq '.[].number' || true)
+          # workflow run 对象自带 pull_requests 字段，列出本次 CI 运行关联的 PR
+          if ! run_json=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID"); then
+            echo "::error::读取 workflow run #$RUN_ID 失败，无法确定关联 PR。"
+            exit 1
+          fi
+          prs=$(printf '%s' "$run_json" | jq -r '[.pull_requests[].number] | join(" ")')
           if [ -z "$prs" ]; then
             echo "该 CI 运行没有关联 PR，跳过。"
             exit 0
           fi
 
           for pr in $prs; do
-            state=$(gh pr view "$pr" --json state --jq .state)
+            if ! state=$(gh pr view "$pr" --json state --jq .state); then
+              echo "::error::读取 PR #$pr 状态失败。"
+              exit 1
+            fi
             if [ "$state" != "OPEN" ]; then
               echo "PR #$pr 状态为 $state，跳过。"
               continue
             fi
 
-            # 防止对过期运行做决定：PR 头提交必须与本次运行的 head_sha 一致
-            head_sha=$(gh pr view "$pr" --json headRefOid --jq .headRefOid)
-            run_sha=$(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq .head_sha)
-            if [ "$head_sha" != "$run_sha" ]; then
-              echo "PR #$pr 已有新提交（$head_sha != $run_sha），本次运行结果作废，跳过。"
+            # 过期运行保护：PR 当前头提交必须与触发本次决定的 CI 运行一致
+            if ! head_sha=$(gh pr view "$pr" --json headRefOid --jq .headRefOid); then
+              echo "::error::读取 PR #$pr 头提交失败。"
+              exit 1
+            fi
+            if [ "$head_sha" != "$HEAD_SHA" ]; then
+              echo "PR #$pr 已有新提交（$head_sha != $HEAD_SHA），本次运行结果作废，跳过。"
               continue
             fi
 
@@ -60,7 +71,8 @@ jobs:
               echo "PR #$pr 已合并。"
             else
               echo "PR #$pr CI 结论为 $CONCLUSION，自动关闭。"
-              gh pr close "$pr" --comment "自动关闭：CI 测试未通过（运行 #$RUN_ID，结论 $CONCLUSION）。请修复后重新提交 PR。"
+              gh pr close "$pr" --comment "自动关闭：CI 测试未通过（运行 #$RUN_ID，结论 $CONCLUSION）。请修复后重新提交 PR。" \
+                || { echo "::error::关闭 PR #$pr 失败。"; exit 1; }
               echo "PR #$pr 已关闭。"
             fi
           done
