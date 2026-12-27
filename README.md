@@ -3,3 +3,5 @@ Yoho Online Judge（简称 Yoho OJ），一个在线编程评测系统，面向�
 
 
 CI smoke test: this line verifies the auto-merge pipeline.
+
+CI retest after pr-bot fix.
