@@ -1,26 +1,22 @@
-name: PR 自动合并/关闭
+name: PR 鑷姩鍚堝苟/鍏抽棴
 
-# 监听 CI 工作流的结果：
-#   - CI 通过  -> 自动合并 PR 到 main（合并方式由仓库变量 MERGE_METHOD 控制，默认 squash）
-#   - CI 失败  -> 自动关闭 PR 并留言说明原因
+# 鐩戝惉 CI 宸ヤ綔娴佺殑缁撴灉锛?#   - CI 閫氳繃  -> 鑷姩鍚堝苟 PR 鍒?main锛堝悎骞舵柟寮忕敱浠撳簱鍙橀噺 MERGE_METHOD 鎺у埗锛岄粯璁?squash锛?#   - CI 澶辫触  -> 鑷姩鍏抽棴 PR 骞剁暀瑷€璇存槑鍘熷洜
 on:
   workflow_run:
     workflows: ["CI"]
     types: [completed]
 
 permissions:
-  actions: read          # 读取 workflow run 对象（其 pull_requests 字段列出关联 PR）
-  pull-requests: write   # 合并 / 关闭 PR
-  contents: write        # 合并提交、删除头分支
+  actions: read          # 璇诲彇 workflow run 瀵硅薄锛堝叾 pull_requests 瀛楁鍒楀嚭鍏宠仈 PR锛?  pull-requests: write   # 鍚堝苟 / 鍏抽棴 PR
+  contents: write        # 鍚堝苟鎻愪氦銆佸垹闄ゅご鍒嗘敮
 
 jobs:
   decide:
-    name: 处理 PR
+    name: 澶勭悊 PR
     runs-on: ubuntu-latest
-    # 只处理由 PR 触发的 CI 运行；部署复用（workflow_call）等运行没有 PR，跳过
-    if: ${{ github.event.workflow_run.event == 'pull_request' }}
+    # 鍙鐞嗙敱 PR 瑙﹀彂鐨?CI 杩愯锛涢儴缃插鐢紙workflow_call锛夌瓑杩愯娌℃湁 PR锛岃烦杩?    if: ${{ github.event.workflow_run.event == 'pull_request' }}
     steps:
-      - name: 合并或关闭 PR
+      - name: 鍚堝苟鎴栧叧闂?PR
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
@@ -31,48 +27,52 @@ jobs:
         run: |
           set -uo pipefail
 
-          # workflow run 对象自带 pull_requests 字段，列出本次 CI 运行关联的 PR
+          # workflow run 瀵硅薄鑷甫 pull_requests 瀛楁锛屽垪鍑烘湰娆?CI 杩愯鍏宠仈鐨?PR
           if ! run_json=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID"); then
-            echo "::error::读取 workflow run #$RUN_ID 失败，无法确定关联 PR。"
+            echo "::error::璇诲彇 workflow run #$RUN_ID 澶辫触锛屾棤娉曠‘瀹氬叧鑱?PR銆?
             exit 1
           fi
           prs=$(printf '%s' "$run_json" | jq -r '[.pull_requests[].number] | join(" ")')
           if [ -z "$prs" ]; then
-            echo "该 CI 运行没有关联 PR，跳过。"
+            echo "璇?CI 杩愯娌℃湁鍏宠仈 PR锛岃烦杩囥€?
             exit 0
           fi
 
           for pr in $prs; do
             if ! state=$(gh pr view "$pr" --json state --jq .state); then
-              echo "::error::读取 PR #$pr 状态失败。"
+              echo "::error::璇诲彇 PR #$pr 鐘舵€佸け璐ャ€?
               exit 1
             fi
             if [ "$state" != "OPEN" ]; then
-              echo "PR #$pr 状态为 $state，跳过。"
+              echo "PR #$pr 鐘舵€佷负 $state锛岃烦杩囥€?
               continue
             fi
 
-            # 过期运行保护：PR 当前头提交必须与触发本次决定的 CI 运行一致
-            if ! head_sha=$(gh pr view "$pr" --json headRefOid --jq .headRefOid); then
-              echo "::error::读取 PR #$pr 头提交失败。"
+            # 杩囨湡杩愯淇濇姢锛歅R 褰撳墠澶存彁浜ゅ繀椤讳笌瑙﹀彂鏈鍐冲畾鐨?CI 杩愯涓€鑷?            if ! head_sha=$(gh pr view "$pr" --json headRefOid --jq .headRefOid); then
+              echo "::error::璇诲彇 PR #$pr 澶存彁浜ゅけ璐ャ€?
               exit 1
             fi
             if [ "$head_sha" != "$HEAD_SHA" ]; then
-              echo "PR #$pr 已有新提交（$head_sha != $HEAD_SHA），本次运行结果作废，跳过。"
+              echo "PR #$pr 宸叉湁鏂版彁浜わ紙$head_sha != $HEAD_SHA锛夛紝鏈杩愯缁撴灉浣滃簾锛岃烦杩囥€?
               continue
             fi
 
             if [ "$CONCLUSION" = "success" ]; then
-              echo "PR #$pr CI 通过，尝试自动合并（方式：$MERGE_METHOD）。"
-              # fork 的 PR 无法删除其头分支，失败时退化为不删分支的合并
-              gh pr merge "$pr" "--$MERGE_METHOD" --delete-branch \
+              echo "PR #$pr CI 閫氳繃锛屽皾璇曡嚜鍔ㄥ悎骞讹紙鏂瑰紡锛?MERGE_METHOD锛夈€?
+              # fork 鐨?PR 鏃犳硶鍒犻櫎鍏跺ご鍒嗘敮锛屽け璐ユ椂閫€鍖栦负涓嶅垹鍒嗘敮鐨勫悎骞?              gh pr merge "$pr" "--$MERGE_METHOD" --delete-branch \
                 || gh pr merge "$pr" "--$MERGE_METHOD" \
-                || { echo "::error::PR #$pr 合并失败（可能受分支保护规则限制）"; exit 1; }
-              echo "PR #$pr 已合并。"
+                || { echo "::error::PR #$pr 鍚堝苟澶辫触锛堝彲鑳藉彈鍒嗘敮淇濇姢瑙勫垯闄愬埗锛?; exit 1; }
+              echo "PR #$pr 宸插悎骞躲€?
+              # 鐢?GITHUB_TOKEN 鍚堝苟浜х敓鐨?push 涓嶄細鍐嶈Е鍙戝叾浠栧伐浣滄祦锛?              # 鎵€浠ヨ繖閲屾樉寮忔淳鍙?Deploy锛屼繚璇佸悎骞跺悗鐨勪唬鐮佷篃涓婁紶鍒版湇鍔″櫒
+              if gh workflow run deploy.yml --ref main; then
+                echo "宸茶Е鍙?Deploy 宸ヤ綔娴侊紙鍚堝苟鍚庤嚜鍔ㄩ儴缃诧級銆?
+              else
+                echo "::warning::瑙﹀彂 Deploy 澶辫触锛岃鍒?Actions 椤甸潰鎵嬪姩杩愯 Deploy"
+              fi
             else
-              echo "PR #$pr CI 结论为 $CONCLUSION，自动关闭。"
-              gh pr close "$pr" --comment "自动关闭：CI 测试未通过（运行 #$RUN_ID，结论 $CONCLUSION）。请修复后重新提交 PR。" \
-                || { echo "::error::关闭 PR #$pr 失败。"; exit 1; }
-              echo "PR #$pr 已关闭。"
+              echo "PR #$pr CI 缁撹涓?$CONCLUSION锛岃嚜鍔ㄥ叧闂€?
+              gh pr close "$pr" --comment "鑷姩鍏抽棴锛欳I 娴嬭瘯鏈€氳繃锛堣繍琛?#$RUN_ID锛岀粨璁?$CONCLUSION锛夈€傝淇鍚庨噸鏂版彁浜?PR銆? \
+                || { echo "::error::鍏抽棴 PR #$pr 澶辫触銆?; exit 1; }
+              echo "PR #$pr 宸插叧闂€?
             fi
           done
