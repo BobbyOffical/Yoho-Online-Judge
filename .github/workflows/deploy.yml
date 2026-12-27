@@ -1,0 +1,92 @@
+name: Deploy
+
+# 有新提交进入 main（或手动触发）时：先跑一遍 CI 测试，通过后把代码推送到 Linux 服务器并重启服务。
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-main
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    name: 部署前测试
+    uses: ./.github/workflows/ci.yml
+
+  deploy:
+    name: 部署到服务器
+    needs: ci
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 检查部署密钥配置
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          missing=0
+          for name in DEPLOY_HOST DEPLOY_USER DEPLOY_SSH_KEY; do
+            if [ -z "${!name}" ]; then
+              echo "::error::缺少 secret：$name（见仓库根目录 CI-CD.md 的配置说明）"
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+      - name: 配置 SSH
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_PORT: ${{ vars.DEPLOY_PORT || '22' }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          if [ -n "$DEPLOY_KNOWN_HOSTS" ]; then
+            printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          else
+            # 首次连接自动记录主机指纹（TOFU）。如需固定指纹，请配置 secret DEPLOY_KNOWN_HOSTS。
+            ssh-keyscan -p "$DEPLOY_PORT" -H "$DEPLOY_HOST" >> ~/.ssh/known_hosts 2>/dev/null \
+              || { echo "::error::无法获取 $DEPLOY_HOST:$DEPLOY_PORT 的主机指纹"; exit 1; }
+          fi
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: 推送代码到服务器
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_PORT: ${{ vars.DEPLOY_PORT || '22' }}
+          DEPLOY_PATH: ${{ vars.DEPLOY_PATH || '/opt/yoho-oj' }}
+        run: |
+          set -euo pipefail
+          SSH="ssh -i $HOME/.ssh/id_deploy -p $DEPLOY_PORT $DEPLOY_USER@$DEPLOY_HOST"
+          $SSH "mkdir -p '$DEPLOY_PATH'"
+          # 通过管道直接解包到部署目录，服务器只需要 tar，无需 rsync
+          tar -czf - -C "$GITHUB_WORKSPACE" \
+            --exclude=.git --exclude=node_modules --exclude=__pycache__ --exclude=.venv . \
+            | $SSH "tar -xzf - -C '$DEPLOY_PATH'"
+          echo "代码已推送到 $DEPLOY_USER@$DEPLOY_HOST:$DEPLOY_PATH"
+
+      - name: 重启服务
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_PORT: ${{ vars.DEPLOY_PORT || '22' }}
+          DEPLOY_PATH: ${{ vars.DEPLOY_PATH || '/opt/yoho-oj' }}
+          DEPLOY_RESTART_CMD: ${{ vars.DEPLOY_RESTART_CMD }}
+        run: |
+          set -euo pipefail
+          SSH="ssh -i $HOME/.ssh/id_deploy -p $DEPLOY_PORT $DEPLOY_USER@$DEPLOY_HOST"
+          # 未配置 DEPLOY_RESTART_CMD 时，依次尝试 pm2 / docker compose / systemd
+          cmd="${DEPLOY_RESTART_CMD:-pm2 restart all --update-env 2>/dev/null || docker compose -f '$DEPLOY_PATH/docker-compose.yml' up -d --build 2>/dev/null || systemctl restart yoho-oj 2>/dev/null || echo '警告：未配置 DEPLOY_RESTART_CMD 且未找到 pm2/docker/systemd 服务，代码已更新但服务未重启'}"
+          $SSH "cd '$DEPLOY_PATH' && $cmd"

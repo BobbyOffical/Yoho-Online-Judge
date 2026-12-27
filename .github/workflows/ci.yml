@@ -1,0 +1,66 @@
+name: CI
+
+# PR 到 main 时跑测试；也可被 deploy.yml 以 workflow_call 复用；支持手动触发。
+on:
+  pull_request:
+    branches: [main]
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  detect:
+    name: 识别项目栈
+    runs-on: ubuntu-latest
+    outputs:
+      node: ${{ steps.detect.outputs.node }}
+      python: ${{ steps.detect.outputs.python }}
+      go: ${{ steps.detect.outputs.go }}
+      rust: ${{ steps.detect.outputs.rust }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: detect
+        shell: bash
+        run: |
+          set -euo pipefail
+          has() { [ -e "$1" ] && echo true || echo false; }
+          {
+            echo "node=$(has package.json)"
+            echo "python=$(has requirements.txt || has pyproject.toml || has setup.py)"
+            echo "go=$(has go.mod)"
+            echo "rust=$(has Cargo.toml)"
+          } >> "$GITHUB_OUTPUT"
+
+  test:
+    name: 测试
+    needs: detect
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Node.js
+        if: needs.detect.outputs.node == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: 安装 Python
+        if: needs.detect.outputs.python == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 安装 Go
+        if: needs.detect.outputs.go == 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: 运行测试
+        run: bash scripts/run-tests.sh
