@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#12231f">
+  <title>Yoho OJ · 让每次提交都有下一步</title>
+  <link rel="icon" href="/logo.svg">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="top">
+    <a class="brand" href="#/home" aria-label="Yoho OJ"><span class="mark">Y</span><span>Yoho<em>OJ</em></span></a>
+    <span class="tagline">让每次提交，都有下一步。</span>
+    <div class="top-tools">
+      <button class="btn ghost mini" id="themeBtn" type="button" aria-label="切换明亮/暗色">◐</button>
+      <button class="btn ghost mini" id="logoutBtn" type="button" hidden>退出</button>
+    </div>
+  </header>
+  <nav id="nav" aria-label="主导航"></nav>
+  <main id="app" tabindex="-1"><section class="loading"><span class="loader"></span><p>正在加载…</p></section></main>
+  <div id="toast" role="status" aria-live="polite"></div>
+  <div id="modal" class="dialog hidden" role="dialog" aria-modal="true" aria-labelledby="dialogTitle">
+    <div class="dialog-panel">
+      <div class="dialog-title"><h2 id="dialogTitle"></h2><button id="closeDialog" class="btn ghost mini" type="button" aria-label="关闭">×</button></div>
+      <div id="dialogBody"></div>
+    </div>
+  </div>
+  <footer><span>YOHO OJ / ALPHA</span><span>Node.js + SQLite · 本地优先 · AI 可选</span></footer>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

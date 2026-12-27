@@ -1,0 +1,17 @@
+# local data and secrets
+data/
+.env
+.env.*
+!.env.example
+*.sqlite
+*.sqlite-*
+*.log
+# collector snapshots
+.yoho-collector/
+# temp
+.tmp-*/
+node_modules/
+__pycache__/
+.venv/
+.DS_Store
+Thumbs.db
