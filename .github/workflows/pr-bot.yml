@@ -9,7 +9,7 @@ on:
     types: [completed]
 
 permissions:
-  actions: read          # 读取 workflow run 对象（其 pull_requests 字段列出关联 PR）
+  actions: write         # 读取 workflow run 对象；并在合并后派发 Deploy（workflow_dispatch 需要 write）
   pull-requests: write   # 合并 / 关闭 PR
   contents: write        # 合并提交、删除头分支
 
