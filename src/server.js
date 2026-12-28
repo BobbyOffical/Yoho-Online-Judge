@@ -918,7 +918,27 @@ export function createApp(options = {}) {
         .run(id, pid, data.title.trim().slice(0, 100), data.statement.trim().slice(0, 30000), json(spec), null,
           'AI 原创草稿（模型：' + (cfg.ai.model || '未记录') + '）', '原创草稿，待核验', 'draft', nowFn());
       if (weak[0]) db.prepare('INSERT OR IGNORE INTO links (problem, concept) VALUES (?,?)').run(id, weak[0].id);
-      return { problemId: id, pid, title: data.title.trim().slice(0, 100) };
+      let casesCount = 0;
+      let testError = null;
+      try {
+        const generated = await callModel(cfg, testdataMessages({
+          statement: data.statement.trim().slice(0, 30000), solution: spec.solution,
+          timeMs: spec.timeMs, memoryMb: spec.memoryMb, filename: null,
+        }), { timeoutMs: 60000 });
+        if (!generated || !Array.isArray(generated.cases) || !generated.cases.length) fail(502, 'AI 没有返回测试点');
+        if (generated.cases.length > 30) fail(502, 'AI 返回的测试点过多（最多 30 个）');
+        const cases = generated.cases.map((c, index) => {
+          if (!c || typeof c.input !== 'string' || typeof c.output !== 'string') fail(502, `AI 第 ${index + 1} 个测试点格式无效`);
+          if (Buffer.byteLength(c.input) + Buffer.byteLength(c.output) > 64 * 1024) fail(502, `AI 第 ${index + 1} 个测试点过大`);
+          return { input: c.input, output: c.output };
+        });
+        saveGeneratedTestdata(problemRow(id), cases, generated.notes);
+        casesCount = cases.length;
+        audit(db, job.decided_by || null, 'problem.testdata.ai_generate', { problemId: id, cases: cases.length, trigger: 'ai_problem_job' });
+      } catch (e) {
+        testError = e.message;
+      }
+      return { problemId: id, pid, title: data.title.trim().slice(0, 100), casesCount, aiTestError: testError };
     }
     if (job.kind === 'import') {
       const url = payload.feedUrl || cfg.agent.feedUrl;

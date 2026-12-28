@@ -50,6 +50,11 @@ test('端到端：导入、发布、目标排赛、CSP 收卷、评测、图谱�
         statement: '输入两个整数 a,b（0≤a,b≤1000），输出 a+b。这是用于验证 AI 草稿流程的题面，必须补充输入输出格式、数据范围和样例。',
         samples: [{ input: '1 2', output: '3' }], solution: '直接输出 a+b。', generatorNotes: '需要补充随机数据与边界数据。',
       });
+    } else if (sys.includes('数据生成助手')) {
+      content = JSON.stringify({
+        cases: [{ input: '1 2', output: '3' }, { input: '0 0', output: '0' }],
+        notes: '覆盖样例与零值，仍需参考程序复核。',
+      });
     } else if (sys.includes('算法学习助教')) {
       content = JSON.stringify({ hint: '先检查输入输出格式。', counterexample: '试试 0 0。', question: '你的加法是否在 long long 范围内？' });
     } else {
@@ -188,11 +193,13 @@ test('端到端：导入、发布、目标排赛、CSP 收卷、评测、图谱�
     assert.equal(r.status, 200);
     assert.equal(r.data.status, 'done', JSON.stringify(r.data));
     assert.ok(r.data.result.problemId);
+    assert.equal(r.data.result.casesCount, 2);
     r = await call('/api/problems/' + r.data.result.problemId);
     assert.equal(r.data.status, 'draft');
-    assert.equal(r.data.needsJudge, true);
+    assert.equal(r.data.needsJudge, false);
+    assert.equal(r.data.aiTests, true);
     r = await call(`/api/problems/${r.data.id}/publish`, { method: 'POST', body: {} });
-    assert.equal(r.status, 409);
+    assert.equal(r.status, 200);
 
     // admin API is protected
     r = await call('/api/admin/users', { method: 'POST', body: { name: 'student', password: 'student-password-1', role: 'user' } });
