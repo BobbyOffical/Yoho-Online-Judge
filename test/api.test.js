@@ -55,6 +55,8 @@ test('端到端：导入、发布、目标排赛、CSP 收卷、评测、图谱�
         cases: [{ input: '1 2', output: '3' }, { input: '0 0', output: '0' }],
         notes: '覆盖样例与零值，仍需参考程序复核。',
       });
+    } else if (sys.includes('题库分类助手')) {
+      content = JSON.stringify({ difficulty: '普及-', concepts: ['io'], reason: '基础输入输出题' });
     } else if (sys.includes('算法学习助教')) {
       content = JSON.stringify({ hint: '先检查输入输出格式。', counterexample: '试试 0 0。', question: '你的加法是否在 long long 范围内？' });
     } else {
@@ -194,10 +196,13 @@ test('端到端：导入、发布、目标排赛、CSP 收卷、评测、图谱�
     assert.equal(r.data.status, 'done', JSON.stringify(r.data));
     assert.ok(r.data.result.problemId);
     assert.equal(r.data.result.casesCount, 2);
+    assert.equal(r.data.result.difficulty, '普及-');
     r = await call('/api/problems/' + r.data.result.problemId);
     assert.equal(r.data.status, 'draft');
     assert.equal(r.data.needsJudge, false);
     assert.equal(r.data.aiTests, true);
+    assert.equal(r.data.difficulty, '普及-');
+    assert.ok(r.data.concepts.some((c) => c.id === 'io'));
     r = await call(`/api/problems/${r.data.id}/publish`, { method: 'POST', body: {} });
     assert.equal(r.status, 200);
 

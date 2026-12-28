@@ -14,7 +14,7 @@ import { unpack, archiveLimits } from './archive.js';
 import { readPackage, findPackageRoots } from './package.js';
 import { buildGraph, weakConcepts, diagnosis } from './knowledge.js';
 import { FORMATS, validateFormat, scoreContest, simulationDates } from './scoring.js';
-import { aiConfigured, callModel, planMessages, explainMessages, problemMessages, testdataMessages } from './ai.js';
+import { aiConfigured, callModel, planMessages, explainMessages, problemMessages, testdataMessages, classifyProblemMessages, DIFFICULTY_LEVELS } from './ai.js';
 import { judgeConfigured, requestJudge, VERDICTS } from './judge.js';
 import { exampleFor, checkers } from './examples.js';
 import { hydroConfigured, requestHydroJudge } from './hydro.js';
@@ -296,6 +296,9 @@ export function createApp(options = {}) {
       })),
       aiDraft: spec.aiDraft === true,
       aiTests: spec.aiGeneratedTests === true,
+      difficulty: spec.difficulty || null,
+      level: spec.level || null,
+      classificationReason: spec.classificationReason || null,
       samples: spec.samples || [],
     };
     if (detail) out.statement = row.statement;
@@ -681,6 +684,42 @@ export function createApp(options = {}) {
     return db.prepare('SELECT * FROM problems WHERE id=?').get(p.id);
   }
 
+  function applyProblemClassification(p, data) {
+    const spec = decodeJson(p.spec);
+    const difficulty = DIFFICULTY_LEVELS.includes(data?.difficulty) ? data.difficulty : null;
+    const requested = Array.isArray(data?.concepts) ? data.concepts : [];
+    const known = db.prepare('SELECT id FROM concepts').all().map((c) => c.id);
+    const chosen = known.filter((id) => requested.includes(id));
+    if (difficulty) {
+      spec.difficulty = difficulty;
+      spec.level = difficulty;
+      spec.classificationReason = String(data?.reason || '').slice(0, 500);
+      spec.classifiedAt = nowFn();
+    }
+    if (spec.aiDraft) {
+      if (difficulty) spec.aiDifficulty = difficulty;
+      if (chosen.length) spec.aiConcepts = chosen;
+    }
+    if (difficulty || chosen.length) {
+      db.prepare('UPDATE problems SET spec=? WHERE id=?').run(json(spec), p.id);
+      if (chosen.length) {
+        db.prepare('DELETE FROM links WHERE problem=?').run(p.id);
+        for (const id of chosen) db.prepare('INSERT OR IGNORE INTO links (problem, concept) VALUES (?,?)').run(p.id, id);
+      }
+    }
+    return { difficulty, concepts: chosen };
+  }
+
+  function validateGeneratedCases(raw) {
+    if (!Array.isArray(raw) || !raw.length) fail(502, 'AI 没有返回测试点');
+    if (raw.length > 30) fail(502, 'AI 返回的测试点过多（最多 30 个）');
+    return raw.map((c, index) => {
+      if (!c || typeof c.input !== 'string' || typeof c.output !== 'string') fail(502, `AI 第 ${index + 1} 个测试点格式无效`);
+      if (Buffer.byteLength(c.input) + Buffer.byteLength(c.output) > 64 * 1024) fail(502, `AI 第 ${index + 1} 个测试点过大`);
+      return { input: c.input, output: c.output };
+    });
+  }
+
   async function importLuoguBatch(operator, body) {
     const settings = getSettings();
     const uids = expandLuoguUids(body.uids ?? body.uid);
@@ -940,27 +979,28 @@ export function createApp(options = {}) {
         .run(id, pid, data.title.trim().slice(0, 100), data.statement.trim().slice(0, 30000), json(spec), null,
           'AI 原创草稿（模型：' + (cfg.ai.model || '未记录') + '）', '原创草稿，待核验', 'draft', nowFn());
       if (weak[0]) db.prepare('INSERT OR IGNORE INTO links (problem, concept) VALUES (?,?)').run(id, weak[0].id);
-      let casesCount = 0;
-      let testError = null;
-      try {
-        const generated = await callModel(cfg, testdataMessages({
-          statement: data.statement.trim().slice(0, 30000), solution: spec.solution,
-          timeMs: spec.timeMs, memoryMb: spec.memoryMb, filename: null,
-        }), { timeoutMs: 60000 });
-        if (!generated || !Array.isArray(generated.cases) || !generated.cases.length) fail(502, 'AI 没有返回测试点');
-        if (generated.cases.length > 30) fail(502, 'AI 返回的测试点过多（最多 30 个）');
-        const cases = generated.cases.map((c, index) => {
-          if (!c || typeof c.input !== 'string' || typeof c.output !== 'string') fail(502, `AI 第 ${index + 1} 个测试点格式无效`);
-          if (Buffer.byteLength(c.input) + Buffer.byteLength(c.output) > 64 * 1024) fail(502, `AI 第 ${index + 1} 个测试点过大`);
-          return { input: c.input, output: c.output };
-        });
-        saveGeneratedTestdata(problemRow(id), cases, generated.notes);
-        casesCount = cases.length;
-        audit(db, job.decided_by || null, 'problem.testdata.ai_generate', { problemId: id, cases: cases.length, trigger: 'ai_problem_job' });
-      } catch (e) {
-        testError = e.message;
+      const generated = await callModel(cfg, testdataMessages({
+        statement: data.statement.trim().slice(0, 30000), solution: spec.solution,
+        timeMs: spec.timeMs, memoryMb: spec.memoryMb, filename: null,
+      }), { timeoutMs: 60000 });
+      let cases;
+      try { cases = validateGeneratedCases(generated?.cases); }
+      catch (e) {
+        db.prepare('DELETE FROM links WHERE problem=?').run(id);
+        db.prepare('DELETE FROM problems WHERE id=?').run(id);
+        fail(502, 'AI 原创题缺少有效测试数据，草稿未保存：' + e.message);
       }
-      return { problemId: id, pid, title: data.title.trim().slice(0, 100), casesCount, aiTestError: testError };
+      const saved = saveGeneratedTestdata(problemRow(id), cases, generated.notes);
+      let classified = { difficulty: null, concepts: [] };
+      try {
+        const dataClass = await callModel(cfg, classifyProblemMessages({ title: saved.title, statement: saved.statement }), { timeoutMs: 30000 });
+        classified = applyProblemClassification(problemRow(id), dataClass);
+      } catch { /* classification can be retried from admin */ }
+      audit(db, job.decided_by || null, 'problem.testdata.ai_generate', { problemId: id, cases: cases.length, trigger: 'ai_problem_job' });
+      return {
+        problemId: id, pid, title: data.title.trim().slice(0, 100), casesCount: cases.length,
+        difficulty: classified.difficulty, concepts: classified.concepts,
+      };
     }
     if (job.kind === 'import') {
       const url = payload.feedUrl || cfg.agent.feedUrl;
@@ -2008,6 +2048,29 @@ export function createApp(options = {}) {
       }
       if (method === 'POST' && pathname === '/api/admin/reset-demo') {
         fail(403, '不支持清空数据操作');
+      }
+      if (method === 'POST' && pathname === '/api/admin/classify-problems') {
+        if (!aiConfigured(settings)) fail(503, '未配置 AI 模型，请在管理台设置后再批量分类');
+        const body = await readJson(req, 1024 * 1024);
+        const onlyMissing = body.onlyMissing !== false;
+        const limit = Math.min(500, Math.max(1, Number(body.limit || 200) || 200));
+        const rows = db.prepare('SELECT * FROM problems ORDER BY created DESC').all().filter((p) => {
+          const spec = decodeJson(p.spec);
+          return !onlyMissing || !spec.difficulty;
+        }).slice(0, limit);
+        const classified = [];
+        const errors = [];
+        for (const row of rows) {
+          try {
+            const data = await callModel(settings, classifyProblemMessages({ title: row.title, statement: row.statement }), { timeoutMs: 30000 });
+            const result = applyProblemClassification(row, data);
+            audit(db, user.id, 'problem.classify', { problemId: row.id, difficulty: result.difficulty, concepts: result.concepts });
+            classified.push({ id: row.id, pid: row.pid, ...result });
+          } catch (e) {
+            errors.push({ id: row.id, pid: row.pid, error: e.message });
+          }
+        }
+        return { total: rows.length, classified: classified.length, results: classified, errors };
       }
       fail(404, '管理接口不存在');
     }

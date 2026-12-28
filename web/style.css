@@ -24,6 +24,9 @@ label.field.inline{cursor:pointer}
 .md.markdown a{color:var(--accent);text-decoration:underline;overflow-wrap:anywhere}
 .md.markdown img{max-width:100%;height:auto}
 .md.markdown hr{border:0;border-top:1px solid var(--line);margin:18px 0}
+.md.markdown .katex{font-size:1.07em}
+.md.markdown .math-block{overflow-x:auto;margin:12px 0}
+.md.markdown .math-block .katex-display{margin:0}
 
 /* Practice solver and editor */
 .solver-layout{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:18px;align-items:start}
