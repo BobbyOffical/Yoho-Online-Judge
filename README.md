@@ -128,3 +128,9 @@ systemctl list-timers yoho-backup.timer
 ```
 
 `tools/backup-data.py` 使用 SQLite backup API 生成一致快照，并把 `packages/`、`attachments/`、`csp/`、`drafts/` 一起打包为 `/opt/yoho-backups/yoho-YYYYMMDD-HHMMSS.tar.gz`（保留最近 14 份；若服务器有 `mongodump`，同时备份 `hydro_yoho` MongoDB 数据库）。恢复时先停止 `pm2 stop yoho-web`，将归档内 `yoho.sqlite` 及数据目录恢复到 `YOHO_DATA`，再 `pm2 start yoho-web`；恢复前请先另存当前数据。
+
+可以先用只读恢复演练脚本检查任意备份归档、SQLite 完整性和各表行数（不会碰线上数据）：
+
+```bash
+python3 /opt/yoho-oj/tools/verify-backup.py /opt/yoho-backups/yoho-YYYYMMDD-HHMMSS.tar.gz
+```
