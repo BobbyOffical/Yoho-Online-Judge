@@ -11,7 +11,7 @@
                     "start":  "node src/server.js",
                     "collector":  "node src/collector.js",
                     "test":  "node --test --test-concurrency=1 test/*.test.js",
-                    "check":  "node --check src/server.js \u0026\u0026 node --check src/collector.js \u0026\u0026 node --check src/judge-service.js \u0026\u0026 node --check src/hydro.js \u0026\u0026 node --check src/luogu.js \u0026\u0026 node --check src/package.js \u0026\u0026 node --check src/archive.js \u0026\u0026 node --check web/app.js",
+                    "check":  "node --check src/server.js \u0026\u0026 node --check src/collector.js \u0026\u0026 node --check src/judge-service.js \u0026\u0026 node --check src/hydro.js \u0026\u0026 node --check src/luogu.js \u0026\u0026 node --check src/package.js \u0026\u0026 node --check src/archive.js \u0026\u0026 node --check web/app.js \u0026\u0026 node --check web/markdown.js",
                     "judge":  "node src/judge-service.js"
                 }
 }

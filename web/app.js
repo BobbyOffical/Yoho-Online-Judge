@@ -1,4 +1,5 @@
 // Yoho OJ frontend: a small dependency-free SPA using the same-origin JSON API.
+import { renderMarkdown } from './markdown.js';
 
 const $ = (s) => document.querySelector(s);
 const app = $('#app');
@@ -35,6 +36,33 @@ function pill(text, cls = '') { return el('span', { class: 'pill ' + cls }, text
 function notice(text, cls = '') { return el('div', { class: 'notice ' + cls }, text); }
 function button(text, fn, cls = 'btn') { return el('button', { class: cls, type: 'button', onclick: fn }, text); }
 function link(href, text) { return el('a', { href, class: 'text-link' }, text); }
+function markdownNode(text, cls = 'md markdown') {
+  const node = el('div', { class: cls });
+  node.innerHTML = renderMarkdown(text || '');
+  return node;
+}
+const CODE_MODES = { 'c++17': 'text/x-c++src', 'c++14': 'text/x-c++src', 'python3': 'text/x-python' };
+function createCodeEditor(textareaEl, initial = '', language = 'c++17') {
+  let cm = null;
+  if (window.CodeMirror) {
+    cm = window.CodeMirror.fromTextArea(textareaEl, {
+      mode: CODE_MODES[language] || 'text/x-c++src', lineNumbers: true, lineWrapping: false,
+      indentUnit: 4, tabSize: 4, indentWithTabs: false, matchBrackets: true, autoCloseBrackets: true,
+      styleActiveLine: true, viewportMargin: Infinity, inputStyle: 'textarea',
+    });
+    cm.setValue(initial);
+  } else {
+    textareaEl.value = initial;
+  }
+  return {
+    cm,
+    getValue: () => cm ? cm.getValue() : textareaEl.value,
+    setValue: (value) => { if (cm) cm.setValue(value); else textareaEl.value = value; },
+    setLanguage: (lang) => { if (cm) cm.setOption('mode', CODE_MODES[lang] || 'text/x-c++src'); },
+    refresh: () => { if (cm) cm.refresh(); },
+    focus: () => { if (cm) cm.focus(); else textareaEl.focus(); },
+  };
+}
 function field(label, input) { return el('div', { class: 'field' }, el('label', {}, label), input); }
 function input(attrs = {}) { return el('input', { ...attrs }); }
 function textarea(attrs = {}, value = '') { const t = el('textarea', { ...attrs }); t.value = value; return t; }
@@ -458,8 +486,28 @@ function testdataDialog(p) {
     casesBox, button('＋ 添加测试点', addCase, 'btn ghost mini'), submit));
 }
 
+function generateTestsDialog(p) {
+  const out = el('div');
+  const start = button('确认让 AI 生成并替换测试点', async () => {
+    start.disabled = true;
+    out.replaceChildren(notice('AI 正在生成测试数据，可能需要几十秒…'));
+    try {
+      const r = await api(`/api/problems/${p.id}/generate-tests`, { method: 'POST', body: { confirm: true } });
+      closeModal(); toast(`AI 已生成 ${r.casesCount} 个测试点；请用参考程序复核`); route();
+    } catch (e) {
+      out.replaceChildren(notice(e.message, 'error'));
+      start.disabled = false;
+    }
+  }, 'btn');
+  openModal('AI 生成测试数据', el('div', {},
+    notice('AI 会根据题面和标程思路生成 10–20 组输入输出，但模型输出可能出错；这会替换现有测试点，发布或比赛前请用参考程序或人工逐组验题。', 'warn'),
+    start, out));
+}
+
 async function renderProblem(id) {
   const p = await api('/api/problems/' + encodeURIComponent(id));
+  let mySubmissions = [];
+  try { mySubmissions = await api(`/api/problems/${p.id}/submissions`); } catch {}
   if (state.user.role === 'admin' && !state.graph) {
     try { state.graph = await api('/api/graph'); } catch {}
   }
@@ -470,15 +518,16 @@ async function renderProblem(id) {
     el('h1', {}, `${p.pid} · ${p.title}`),
     el('p', {}, `${p.source || '自建题'} · 许可：${p.license || '未填写'}`))));
   const grid = el('div', { class: 'split' });
-  const main = card(el('p', { class: 'mini-title' }, '题面'), el('pre', { class: 'md' }, p.statement || '（暂无题面）'));
+  const main = card(el('p', { class: 'mini-title' }, '题面'), markdownNode(p.statement || '（暂无题面）'));
   if (p.type === 'remote_judge') {
     main.appendChild(notice(`Hydro 远程评测：${p.remote?.subType || '?'} / ${p.remote?.target || '?'}。提交会发送到管理员配置的 Hydro 站点，由远端沙箱评测；本地不会运行这份代码。`));
   } else if (p.needsJudge) {
     main.appendChild(notice(p.aiDraft ? '这是 AI 原创题草稿：尚未生成测试数据、标程和标准答案，不能直接比赛。' : '该题尚未绑定可评测测试数据。', 'warn'));
   }
+  if (p.aiTests) main.appendChild(notice('本题测试点由 AI 生成，尚未独立验题；发布或用于比赛前请用参考程序复核。', 'warn'));
   if (p.samples?.length) {
     main.appendChild(el('h3', {}, '样例（AI 草稿或手动声明，未经独立验证）'));
-    for (const [i, s] of p.samples.entries()) main.appendChild(el('pre', { class: 'md' }, `样例 ${i + 1} 输入\n${s.input}\n\n样例 ${i + 1} 输出\n${s.output}`));
+    for (const [i, s] of p.samples.entries()) main.appendChild(markdownNode(`### 样例 ${i + 1}\n\n\`\`\`input\n${s.input}\n\`\`\`\n\n\`\`\`output\n${s.output}\n\`\`\``));
   }
   const attachments = card(el('h3', {}, '题目附件'));
   if (!p.attachments?.length) attachments.appendChild(el('p', { class: 'small muted' }, '暂无附件。'));
@@ -520,7 +569,10 @@ async function renderProblem(id) {
       try { await api(`/api/problems/${p.id}/publish`, { method: 'POST', body: {} }); toast('题目已发布'); route(); } catch (e) { handleError(e); }
     }));
     else admin.appendChild(pill('已发布', 'ready'));
-    if (p.type !== 'remote_judge') admin.appendChild(button('更新测试点', () => testdataDialog(p), 'btn ghost mini'));
+    if (p.type !== 'remote_judge') {
+      admin.appendChild(button('更新测试点', () => testdataDialog(p), 'btn ghost mini'));
+      admin.appendChild(button('AI 生成测试数据', () => generateTestsDialog(p), 'btn ghost mini'));
+    }
     if (p.spec?.solution) admin.appendChild(el('p', { class: 'small muted' }, '标程思路：' + p.spec.solution));
     const conceptSel = select([['', '（不关联知识点）'], ...state.graph?.nodes?.map((n) => [n.id, n.name]) || []], p.concepts[0]?.id || '');
     admin.appendChild(field('关联知识点', conceptSel));
@@ -548,13 +600,63 @@ async function renderProblem(id) {
     side.appendChild(admin);
   } else {
     if (p.status !== 'published') side.appendChild(notice('这是你的题目草稿，管理员发布后其他用户才能看到。', 'warn'));
-    if (canManage && p.type !== 'remote_judge') side.appendChild(button('更新测试点', () => testdataDialog(p), 'btn ghost mini'));
+    if (canManage && p.type !== 'remote_judge') {
+      side.appendChild(button('更新测试点', () => testdataDialog(p), 'btn ghost mini'));
+      side.appendChild(button('AI 生成测试数据', () => generateTestsDialog(p), 'btn ghost mini'));
+    }
     side.appendChild(button('让 AI 给提示', () => explainDialog(p.id), 'btn ghost'));
   }
   side.appendChild(button('返回题库', () => { location.hash = '#/problems'; }, 'btn ghost'));
   grid.append(main, side);
   box.appendChild(grid);
+  if (p.status === 'published' || canManage) {
+    const solve = card(el('h2', {}, '在线做题'), el('p', { class: 'small muted' }, p.type === 'remote_judge'
+      ? '提交会发送到已配置的 Hydro 远程评测，由远端返回结果。'
+      : '提交会在独立的隔离评测服务中编译运行，不会在网页进程执行代码。'));
+    if (p.type !== 'remote_judge' && p.needsJudge) solve.appendChild(notice('这道题还没有测试数据，暂时无法得到评测结果；请联系题目创建者或管理员补充。', 'warn'));
+    const toolbar = el('div', { class: 'editor-toolbar' });
+    const langSel = select([['c++17', 'C++17'], ['c++14', 'C++14'], ['python3', 'Python 3']], 'c++17');
+    const resetBtn = button('清空代码', () => codeEditor.setValue(''), 'btn ghost mini');
+    toolbar.append(el('label', { class: 'small muted' }, '语言'), langSel, resetBtn);
+    const codeArea = textarea({ rows: 14, placeholder: '// 在这里写代码，Ctrl+Enter 提交' });
+    const editorHost = el('div', { class: 'editor-shell' }, codeArea);
+    const resultBox = el('div', { class: 'result-box' });
+    const historyBox = el('div', { class: 'stack' });
+    const renderHistory = () => {
+      if (!mySubmissions.length) { historyBox.replaceChildren(el('p', { class: 'small muted' }, '还没有练习提交。')); return; }
+      historyBox.replaceChildren(...mySubmissions.slice(0, 10).map((s) => {
+        const det = el('details', { class: 'list-item' },
+          el('summary', {}, `${fmt(s.submittedAt)} · ${s.language} · ${s.status === 'done' ? s.verdict : s.status}${s.score != null ? ' · ' + s.score + ' 分' : ''}`),
+          el('pre', { class: 'md' }, s.code));
+        if (s.message) det.appendChild(el('pre', { class: 'md' }, s.message));
+        return det;
+      }));
+    };
+    renderHistory();
+    const submitBtn = button('提交并评测', async () => {
+      try {
+        const code = codeEditor.getValue();
+        if (!code.trim()) throw new Error('请先写代码');
+        submitBtn.disabled = true;
+        resultBox.replaceChildren(notice('正在评测，请稍候…'));
+        const r = await api(`/api/problems/${p.id}/submit`, { method: 'POST', body: { language: langSel.value, code } });
+        resultBox.replaceChildren(submissionResultNode(r));
+        toast(r.status === 'done' && r.verdict === 'accepted' ? '通过！' : '评测完成', !(r.status === 'done' && r.verdict === 'accepted'));
+        mySubmissions = await api(`/api/problems/${p.id}/submissions`);
+        renderHistory();
+      } catch (e) {
+        resultBox.replaceChildren(notice(e.message, 'error'));
+      } finally { submitBtn.disabled = false; }
+    }, 'btn');
+    const codeEditor = createCodeEditor(codeArea, '', 'c++17');
+    if (codeEditor.cm) codeEditor.cm.setOption('extraKeys', { 'Ctrl-Enter': () => submitBtn.click() });
+    langSel.addEventListener('change', () => codeEditor.setLanguage(langSel.value));
+    toolbar.appendChild(submitBtn);
+    solve.append(toolbar, editorHost, resultBox, el('h3', { style: 'margin-top:18px' }, '最近提交'), historyBox);
+    box.appendChild(solve);
+  }
   render(box);
+  if (typeof codeEditor !== 'undefined') setTimeout(() => codeEditor.refresh(), 0);
 }
 
 function explainDialog(problemId) {
@@ -680,6 +782,7 @@ async function renderContest(id) {
   };
   updateClock();
   state.timer = setInterval(updateClock, 1000);
+  let contestEditor = null;
 
   // admin panel
   if (state.user.role === 'admin') {
@@ -707,7 +810,7 @@ async function renderContest(id) {
       el('h3', { style: 'margin:0' }, `${p.pid} · ${p.title}`),
       el('div', { class: 'actions' }, pill(p.points + ' 分'), pill(p.fileIo ? `文件 IO ${p.fileIo}.in / .out` : '标准 IO'))));
     if (p.hidden) pc.appendChild(el('p', { class: 'small muted' }, '比赛开始后可见题面。'));
-    else if (p.statement) pc.appendChild(el('pre', { class: 'md' }, p.statement));
+    else if (p.statement) pc.appendChild(markdownNode(p.statement));
     if (!p.hidden && p.attachments?.length) {
       const al = el('div', { class: 'actions' });
       al.appendChild(el('span', { class: 'small muted' }, '题目附件：'));
@@ -722,17 +825,21 @@ async function renderContest(id) {
     const problemSel = select(c.problems.map((p) => [p.id, `${p.pid} · ${p.title}`]), c.problems[0].id);
     const lang = select([['c++17', 'C++17'], ['c++14', 'C++14'], ['python3', 'Python 3']], 'c++17');
     const mode = select([['points', 'points（测试点分数）'], ['full', 'full（仅整题 AC）']], 'full');
-    const code = textarea({ rows: 12, placeholder: '// 在这里写代码，提交后等待比赛结束统一评测' });
+    const code = textarea({ rows: 12, placeholder: '// 在这里写代码，Ctrl+Enter 提交' });
+    const editorHost = el('div', { class: 'editor-shell' }, code);
     const box2 = el('div', { class: 'form-row' }, field('题目', problemSel), field('语言', lang));
-    const form = card(el('h2', {}, '提交代码'), box2, c.format === 'ioi' ? field('IOI 模式', mode) : null,
-      field('源代码', code),
-      button('提交', async () => {
+    const submitBtn = button('提交', async () => {
         try {
-          await api(`/api/contests/${c.id}/submit`, { method: 'POST', body: { problemId: problemSel.value, language: lang.value, code: code.value, mode: mode.value } });
+          await api(`/api/contests/${c.id}/submit`, { method: 'POST', body: { problemId: problemSel.value, language: lang.value, code: contestEditor.getValue(), mode: mode.value } });
           toast('已提交，等待比赛结束后统一评测'); route();
         } catch (e) { handleError(e); }
-      }));
+      });
+    const form = card(el('h2', {}, '提交代码'), box2, c.format === 'ioi' ? field('IOI 模式', mode) : null,
+      el('p', { class: 'mini-title' }, '源代码 · IDE'), editorHost, el('div', { class: 'editor-toolbar' }, submitBtn));
     box.appendChild(form);
+    contestEditor = createCodeEditor(code, '', 'c++17');
+    if (contestEditor.cm) contestEditor.cm.setOption('extraKeys', { 'Ctrl-Enter': () => submitBtn.click() });
+    lang.addEventListener('change', () => contestEditor.setLanguage(lang.value));
   } else if (c.status === 'running' && c.collector) {
     box.appendChild(notice('本场使用 CSP 本地收卷：请直接在本机文件夹编写代码，比赛结束后由收码器统一收取。'));
   }
@@ -777,6 +884,7 @@ async function renderContest(id) {
     box.appendChild(sc);
   }
   render(box);
+  if (contestEditor) setTimeout(() => contestEditor.refresh(), 0);
 }
 
 function diagnosis(verdict) {
@@ -790,6 +898,28 @@ function diagnosis(verdict) {
     compile_error: '编译错误：先从第一条报错开始修。',
   };
   return map[verdict] || '';
+}
+
+function submissionResultNode(s) {
+  const ok = s.status === 'done' && s.verdict === 'accepted';
+  const statusText = s.status === 'done'
+    ? `${s.verdict}${s.score != null ? ' · ' + s.score + ' 分' : ''}`
+    : s.status === 'error' ? '评测服务出错' : '等待评测';
+  const box = el('div', { class: 'stack' },
+    el('div', { class: 'notice' + (ok ? '' : ' warn') },
+      el('strong', {}, statusText), s.status === 'done' ? el('p', {}, diagnosis(s.verdict)) : null));
+  if (s.cases?.length) {
+    const table = el('table'), head = el('tr');
+    for (const h of ['#', '状态', '耗时', '内存']) head.appendChild(el('th', {}, h));
+    const thead = el('thead', {}, head), tbody = el('tbody');
+    for (const c of s.cases) tbody.appendChild(el('tr', {},
+      el('td', {}, String(c.id)), el('td', {}, c.status || '—'),
+      el('td', {}, c.time_ms != null ? c.time_ms + ' ms' : '—'), el('td', {}, c.memory_kb != null ? Math.round(c.memory_kb / 1024) + ' MiB' : '—')));
+    table.append(thead, tbody);
+    box.appendChild(el('div', { class: 'table-wrap' }, table));
+  }
+  if (s.message) box.appendChild(el('pre', { class: 'md' }, s.message));
+  return box;
 }
 
 // ---------- plans ----------

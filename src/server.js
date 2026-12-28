@@ -14,7 +14,7 @@ import { unpack, archiveLimits } from './archive.js';
 import { readPackage, findPackageRoots } from './package.js';
 import { buildGraph, weakConcepts, diagnosis } from './knowledge.js';
 import { FORMATS, validateFormat, scoreContest, simulationDates } from './scoring.js';
-import { aiConfigured, callModel, planMessages, explainMessages, problemMessages } from './ai.js';
+import { aiConfigured, callModel, planMessages, explainMessages, problemMessages, testdataMessages } from './ai.js';
 import { judgeConfigured, requestJudge, VERDICTS } from './judge.js';
 import { exampleFor, checkers } from './examples.js';
 import { hydroConfigured, requestHydroJudge } from './hydro.js';
@@ -272,6 +272,7 @@ export function createApp(options = {}) {
         timeMs: s.timeMs, memoryMb: s.memoryMb,
       })),
       aiDraft: spec.aiDraft === true,
+      aiTests: spec.aiGeneratedTests === true,
       samples: spec.samples || [],
     };
     if (detail) out.statement = row.statement;
@@ -649,13 +650,13 @@ export function createApp(options = {}) {
       if (!row) fail(422, '组卷引用了不存在的题目');
       const isFileIo = !!decodeJson(row.spec).filename;
       const slug = (decodeJson(row.spec).filename || row.pid).toLowerCase().replace(/[^a-z0-9_]/g, '') || 'task';
+      if (contest.format === 'csp' && !isFileIo) fail(422, `CSP 赛制要求题目 ${row.pid} 配置为文件 IO（filename）`);
       if (cfg.collector) {
         if (!/^[a-z][a-z0-9_]{0,31}$/.test(slug)) fail(422, '题目文件前缀无效');
         if (Object.values(cfg.slugs).includes(slug)) fail(422, '比赛内题目的文件前缀重复：' + slug);
         cfg.slugs[row.id] = slug;
         if (!isFileIo && contest.format === 'csp') {
-          // CSP contests must use file IO: the problem spec should define filename.
-          fail(422, `CSP 赛题 ${row.pid} 需要先在题目设置中配置文件 IO（filename）`);
+          fail(422, `CSP 赛制要求题目 ${row.pid} 配置为文件 IO（filename）`);
         }
       }
     }
@@ -691,9 +692,10 @@ export function createApp(options = {}) {
     for (const p of problems) {
       const pr = problemRow(p.id || p.problem);
       if (!pr) fail(422, '题目不存在');
+      if (row.format === 'csp' && !decodeJson(pr.spec).filename) fail(422, `CSP 赛制要求题目 ${pr.pid} 配置为文件 IO`);
       if (isCollector) {
         const slug = (decodeJson(pr.spec).filename || pr.pid).toLowerCase().replace(/[^a-z0-9_]/g, '') || 'task';
-        if (row.format === 'csp' && !decodeJson(pr.spec).filename) fail(422, `CSP 赛题 ${pr.pid} 缺少文件 IO 配置`);
+        if (row.format === 'csp' && !decodeJson(pr.spec).filename) fail(422, `CSP 赛制要求题目 ${pr.pid} 配置为文件 IO`);
         if (Object.values(slugs).includes(slug)) fail(422, '题目文件前缀重复');
         slugs[pr.id] = slug;
       }
@@ -726,42 +728,55 @@ export function createApp(options = {}) {
     const concept = concepts[0]?.id || null;
     const ok = verdict === 'accepted' ? 1 : 0;
     db.prepare('INSERT OR REPLACE INTO attempts (id,session,problem,concept,uid,kind,ok,score,detail,seconds,created,withheld) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)')
-      .run(submission.id, submission.contest, problemRowValue.id, concept, submission.uid, 'contest',
+      .run(submission.id, submission.contest || null, problemRowValue.id, concept, submission.uid, submission.contest ? 'contest' : 'practice',
         ok, score, json({ verdict, score, concepts: concepts.map((c) => c.id) }), null, nowFn(), 0);
   }
 
-  async function judgeContest(contestRow) {
+  async function judgeOne(sub) {
     const cfg = getSettings();
-    const subs = db.prepare("SELECT * FROM submissions WHERE contest=? AND status IN ('queued','error') ORDER BY submitted_at").all(contestRow.id);
-    for (const sub of subs) {
-      const problem = problemRow(sub.problem);
-      if (!problem) continue;
-      let result;
-      try {
-        const problemSpec = decodeJson(problem.spec);
-        const god = problemSpec.type === 'remote_judge'
-          ? await requestHydroJudge(cfg.hydro, sub, problem, {
-            fetchImpl: options.fetchImpl || fetch,
-            pollIntervalMs: options.hydroPollMs ?? 700,
-            pollTimeoutMs: options.hydroPollTimeoutMs ?? 90000,
-          })
-          : await requestJudge(cfg, { submission: sub, problem, packagePath: problem.package_path, fs });
-        result = {
-          verdict: god.verdict, score: god.score,
-          detailed: json({ cases: god.cases, message: god.message, hydro: god.hydro || null }),
-          hydroUrl: god.hydro?.url || null, hydroId: god.hydro?.rid || null,
-        };
-      } catch (e) {
-        result = { verdict: null, score: 0, detailed: json({ message: e.message }) };
-      }
-      if (result.verdict) {
-        db.prepare("UPDATE submissions SET status='done', verdict=?, score=?, detailed=?, hydro_url=COALESCE(?,hydro_url), hydro_id=COALESCE(?,hydro_id) WHERE id=?")
-          .run(result.verdict, result.score, result.detailed, result.hydroUrl || null, result.hydroId || null, sub.id);
-        recordAttempt(sub, problem, result.verdict, result.score);
-      } else {
-        db.prepare("UPDATE submissions SET status='error', detailed=? WHERE id=?").run(result.detailed, sub.id);
-      }
+    const problem = problemRow(sub.problem);
+    if (!problem) return sub;
+    let result;
+    try {
+      const problemSpec = decodeJson(problem.spec);
+      const god = problemSpec.type === 'remote_judge'
+        ? await requestHydroJudge(cfg.hydro, sub, problem, {
+          fetchImpl: options.fetchImpl || fetch,
+          pollIntervalMs: options.hydroPollMs ?? 700,
+          pollTimeoutMs: options.hydroPollTimeoutMs ?? 90000,
+        })
+        : await requestJudge(cfg, { submission: sub, problem, packagePath: problem.package_path, fs });
+      result = {
+        verdict: god.verdict, score: god.score,
+        detailed: json({ cases: god.cases, message: god.message, hydro: god.hydro || null }),
+        hydroUrl: god.hydro?.url || null, hydroId: god.hydro?.rid || null,
+      };
+    } catch (e) {
+      result = { verdict: null, score: 0, detailed: json({ message: e.message }) };
     }
+    if (result.verdict) {
+      db.prepare("UPDATE submissions SET status='done', verdict=?, score=?, detailed=?, hydro_url=COALESCE(?,hydro_url), hydro_id=COALESCE(?,hydro_id) WHERE id=?")
+        .run(result.verdict, result.score, result.detailed, result.hydroUrl || null, result.hydroId || null, sub.id);
+      recordAttempt(sub, problem, result.verdict, result.score);
+    } else {
+      db.prepare("UPDATE submissions SET status='error', detailed=? WHERE id=?").run(result.detailed, sub.id);
+    }
+    return db.prepare('SELECT * FROM submissions WHERE id=?').get(sub.id);
+  }
+
+  async function judgeContest(contestRow) {
+    const subs = db.prepare("SELECT * FROM submissions WHERE contest=? AND status IN ('queued','error') ORDER BY submitted_at").all(contestRow.id);
+    for (const sub of subs) await judgeOne(sub);
+  }
+
+  function submissionJson(s) {
+    const detail = decodeJson(s.detailed);
+    return {
+      id: s.id, problemId: s.problem, contest: s.contest || null,
+      language: s.language, code: s.code, status: s.status, verdict: s.verdict, score: s.score,
+      submittedAt: s.submitted_at, cases: detail.cases || [], message: detail.message || '',
+      hydro: detail.hydro || null,
+    };
   }
 
   async function runJob(job) {
@@ -1143,6 +1158,49 @@ export function createApp(options = {}) {
       db.prepare('UPDATE goals SET active=0 WHERE id=?').run(g.id);
       return { ok: true };
     }
+    m = /^\/api\/problems\/([^/]+)\/generate-tests$/.exec(pathname);
+    if (method === 'POST' && m) {
+      const p = problemRow(decodeURIComponent(m[1]));
+      if (!p || !problemAccess(p, user).visible) fail(404, '题目不存在');
+      if (!canManageProblem(p, user)) fail(403, '只有题目创建者或管理员可以让 AI 生成测试数据');
+      const spec = decodeJson(p.spec);
+      if (spec.type !== 'default') fail(409, '只有本地普通程序题可以生成测试点');
+      if (!aiConfigured(settings)) fail(503, '未配置 AI 模型，请在管理台设置');
+      const body = await readJson(req);
+      if (body.confirm !== true) fail(422, 'AI 生成测试点会替换现有测试点，请确认后再执行');
+      const data = await callModel(settings, testdataMessages({
+        statement: p.statement, solution: spec.solution || '',
+        timeMs: spec.timeMs, memoryMb: spec.memoryMb, filename: spec.filename || null,
+      }), { timeoutMs: 90000 });
+      if (!data || !Array.isArray(data.cases) || !data.cases.length) fail(502, 'AI 没有返回测试点');
+      if (data.cases.length > 30) fail(502, 'AI 返回的测试点过多（最多 30 个）');
+      const cases = data.cases.map((c, i) => {
+        if (!c || typeof c.input !== 'string' || typeof c.output !== 'string') fail(502, `AI 第 ${i + 1} 个测试点格式无效`);
+        if (Buffer.byteLength(c.input) + Buffer.byteLength(c.output) > 64 * 1024) fail(502, `AI 第 ${i + 1} 个测试点过大`);
+        return { input: c.input, output: c.output };
+      });
+      const tempDir = path.join(dataDir, 'packages', p.id + '-unpack');
+      fs.rmSync(tempDir, { recursive: true, force: true });
+      fs.mkdirSync(tempDir, { recursive: true, mode: 0o700 });
+      const zipPath = path.join(dataDir, 'packages', p.id + '.zip');
+      try {
+        const archive = makeManualProblemZip({
+          pid: p.pid, title: p.title, statement: p.statement,
+          timeMs: spec.timeMs, memoryMb: spec.memoryMb, filename: spec.filename, cases,
+        });
+        fs.writeFileSync(zipPath, archive, { mode: 0o600 });
+        unpack(zipPath, tempDir);
+        const pkg = readPackage(tempDir);
+        pkg.spec.samples = spec.samples || [];
+        pkg.spec.aiGeneratedTests = true;
+        pkg.spec.aiTestNotes = String(data.notes || '').slice(0, 2000);
+        db.prepare('UPDATE problems SET spec=?, package_path=? WHERE id=?').run(json(pkg.spec), zipPath, p.id);
+      } finally {
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+      audit(db, user.id, 'problem.testdata.ai_generate', { problemId: p.id, cases: cases.length });
+      return problemPublic(db.prepare('SELECT * FROM problems WHERE id=?').get(p.id), true, true);
+    }
     m = /^\/api\/problems\/([^/]+)\/testdata$/.exec(pathname);
     if (method === 'POST' && m) {
       const p = problemRow(decodeURIComponent(m[1]));
@@ -1227,6 +1285,37 @@ export function createApp(options = {}) {
       if (!p || !problemAccess(p, user).visible) fail(404, '题目不存在');
       const canManage = canManageProblem(p, user);
       return problemPublic(p, canManage, true);
+    }
+    m = /^\/api\/problems\/([^/]+)\/submit$/.exec(pathname);
+    if (method === 'POST' && m) {
+      const p = problemRow(decodeURIComponent(m[1]));
+      if (!p || !problemAccess(p, user).visible) fail(404, '题目不存在');
+      if (p.status !== 'published' && !canManageProblem(p, user)) fail(409, '题目尚未发布，不能提交');
+      const spec = decodeJson(p.spec);
+      if (spec.type === 'remote_judge') {
+        if (!hydroConfigured(settings.hydro)) fail(409, '尚未配置 Hydro 远程评测，请联系管理员');
+      } else if (!judgeConfigured(settings)) {
+        fail(409, '尚未配置本地评测服务，请联系管理员');
+      }
+      const body = await readJson(req);
+      if (typeof body.code !== 'string' || !body.code.trim() || body.code.length > 512 * 1024) fail(422, '代码不能为空且不超过 512 KiB');
+      const language = ['c++17', 'c++14', 'python3'].includes(body.language) ? body.language : 'c++17';
+      const id = uid('sub');
+      const mode = body.mode === 'full' ? 'full' : 'points';
+      db.prepare(`INSERT INTO submissions (id,contest,problem,uid,code,language,status,created,submitted_at,source,mode)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(id, '', p.id, user.id, body.code, language, 'queued', nowFn(), nowFn(), 'practice', mode);
+      let sub = db.prepare('SELECT * FROM submissions WHERE id=?').get(id);
+      try { sub = await judgeOne(sub); } catch (e) {
+        db.prepare("UPDATE submissions SET status='error', detailed=? WHERE id=?").run(json({ message: e.message }), id);
+        sub = db.prepare('SELECT * FROM submissions WHERE id=?').get(id);
+      }
+      return submissionJson(sub);
+    }
+    m = /^\/api\/problems\/([^/]+)\/submissions$/.exec(pathname);
+    if (method === 'GET' && m) {
+      const p = problemRow(decodeURIComponent(m[1]));
+      if (!p || !problemAccess(p, user).visible) fail(404, '题目不存在');
+      return db.prepare("SELECT * FROM submissions WHERE problem=? AND uid=? AND contest='' ORDER BY submitted_at DESC LIMIT 20").all(p.id, user.id).map(submissionJson);
     }
     if (method === 'POST' && pathname === '/api/problems') {
       const body = await readJson(req, 4 * 1024 * 1024);

@@ -113,14 +113,13 @@ function makeSession(settings, fetchImpl) {
     if (page.status >= 400) throw new Error(`502: 打开 Hydro 登录页失败（HTTP ${page.status}）`);
     const html = await page.text();
     const token = await readCsrf(html);
-    if (!token) throw new Error('502: Hydro 登录页没有 CSRF token（可能被风控或站点版本不兼容）');
+    const form = { uname: username, password, rememberme: 'on' };
+    const headers = { 'Content-Type': 'application/x-www-form-urlencoded', Referer: base + '/login' };
+    if (token) { form._csrf = token; headers['X-CSRF-Token'] = token; }
     const res = await request('/login', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        'X-CSRF-Token': token, Referer: base + '/login',
-      },
-      body: formEncode({ uname: username, password, rememberme: 'on', _csrf: token }),
+      headers,
+      body: formEncode(form),
     });
     const text = await res.text();
     const data = parseJsonBody(text);
@@ -274,30 +273,31 @@ export async function requestHydroJudge(hydroSettings, submission, problem, opti
   try { allowed = await getAllowedLanguages(session, pid); } catch { /* submit page will validate too */ }
   const lang = pickLanguage(allowed, submission.language);
   const submitPage = await session.request(`/d/${domain}/p/${pid}/submit`);
+  if (submitPage.status >= 300 && submitPage.status < 400 && /login/i.test(submitPage.headers.get('location') || '')) {
+    throw new Error('502: Hydro 登录状态已失效（请检查 Cookie/账号）');
+  }
   if (submitPage.status === 401 || submitPage.status === 403) throw new Error('502: Hydro 登录状态已失效（请检查 Cookie/账号）');
   if (submitPage.status >= 400) throw new Error(`502: Hydro 提交页不可用（HTTP ${submitPage.status}）`);
   const pageHtml = await submitPage.text();
   const token = parseCsrf(pageHtml) || session.getCsrf();
-  if (!token) throw new Error('502: Hydro 提交页没有 CSRF token');
-  let res = await session.request(`/d/${domain}/p/${pid}/submit`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/x-www-form-urlencoded', 'X-CSRF-Token': token,
+  const makeForm = (csrfToken) => {
+    const fields = { code: submission.code, lang };
+    const headers = {
+      'Content-Type': 'application/x-www-form-urlencoded',
       'X-Requested-With': 'XMLHttpRequest', Referer: `${session.base}/d/${domain}/p/${pid}/submit`,
-    },
-    body: formEncode({ code: submission.code, lang, _csrf: token }),
+    };
+    if (csrfToken) { fields._csrf = csrfToken; headers['X-CSRF-Token'] = csrfToken; }
+    return { headers, body: formEncode(fields) };
+  };
+  let res = await session.request(`/d/${domain}/p/${pid}/submit`, {
+    method: 'POST', ...makeForm(token),
   });
   if (res.status === 403) {
     const fresh = await session.request(`/d/${domain}/p/${pid}/submit`);
     const freshToken = parseCsrf(await fresh.text());
     if (freshToken) {
       res = await session.request(`/d/${domain}/p/${pid}/submit`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded', 'X-CSRF-Token': freshToken,
-          'X-Requested-With': 'XMLHttpRequest', Referer: `${session.base}/d/${domain}/p/${pid}/submit`,
-        },
-        body: formEncode({ code: submission.code, lang, _csrf: freshToken }),
+        method: 'POST', ...makeForm(freshToken),
       });
     }
   }
