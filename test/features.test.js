@@ -512,3 +512,66 @@ test('题库标准 IO 做题、CSP 仍要求文件 IO、AI 生成测试数据与
     await close(server); await close(judgeServer); await close(aiServer); app.db.close(); fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('GESP 客观题：创建、发布、练习判分与比赛作答', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yoho-objective-'));
+  const clock = { now: Date.parse('2026-12-28T10:00:00+08:00') };
+  const app = createApp({ dir: path.join(root, 'data'), env: {}, now: () => clock.now });
+  const server = http.createServer(app.handle);
+  const base = await listen(server);
+  const admin = makeClient(base), student = makeClient(base);
+  try {
+    let r = await admin.call('/api/setup', { method: 'POST', body: { name: 'admin', password: 'correct-horse-battery' } });
+    admin.setSession(r.data);
+    r = await admin.call('/api/admin/users', { method: 'POST', body: { name: 'student', password: 'student-password-1', role: 'user' } });
+    assert.equal(r.status, 200);
+    r = await student.call('/api/login', { method: 'POST', body: { name: 'student', password: 'student-password-1' } });
+    assert.equal(r.status, 200); student.setSession(r.data);
+    r = await admin.call('/api/problems', { method: 'POST', body: {
+      type: 'objective', title: 'GESP 二级 运算符优先级',
+      statement: '表达式 2 + 3 * 4 的值是多少？',
+      options: [{ key: 'A', text: '14' }, { key: 'B', text: '20' }, { key: 'C', text: '24' }, { key: 'D', text: '9' }],
+      answer: 'A', explanation: '先乘除后加减，3 * 4 = 12。',
+    } });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    const p = r.data;
+    assert.equal(p.type, 'objective');
+    assert.equal(p.needsJudge, false);
+    assert.equal(p.options.length, 4);
+    assert.match(p.pid, /^O/);
+    r = await admin.call(`/api/problems/${p.id}/publish`, { method: 'POST', body: {} });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    r = await student.call('/api/problems/' + p.id);
+    assert.equal(r.status, 200);
+    assert.equal(JSON.stringify(r.data).includes('"answer"'), false);
+    const pub = await fetch(base + '/api/public/problems/' + p.id).then((x) => x.json());
+    assert.equal(JSON.stringify(pub).includes('"answer"'), false);
+    r = await student.call(`/api/problems/${p.id}/submit`, { method: 'POST', body: { answer: 'B' } });
+    assert.equal(r.status, 200);
+    assert.equal(r.data.verdict, 'wrong_answer');
+    assert.equal(r.data.score, 0);
+    r = await student.call(`/api/problems/${p.id}/submit`, { method: 'POST', body: { answer: 'A' } });
+    assert.equal(r.status, 200);
+    assert.equal(r.data.verdict, 'accepted');
+    assert.equal(r.data.score, 100);
+    assert.match(r.data.message, /先乘除后加减/);
+    r = await student.call(`/api/problems/${p.id}/submissions`);
+    assert.equal(r.data.length, 2);
+    r = await admin.call('/api/contests', { method: 'POST', body: {
+      title: 'GESP 客观题模拟', format: 'gesp', start: clock.now - 60000, end: clock.now + 3600000,
+      publish: true, problemUids: [p.pid],
+    } });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    const contest = r.data;
+    r = await student.call(`/api/contests/${contest.id}/submit`, { method: 'POST', body: { problemId: p.id, answer: 'A' } });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.equal(r.data.status, 'done');
+    assert.equal(r.data.verdict, 'accepted');
+    assert.equal(r.data.score, 100);
+    r = await student.call('/api/contests/' + contest.id);
+    assert.equal(r.data.submissions[0].status, 'done');
+    assert.equal(r.data.submissions[0].verdict, 'accepted');
+  } finally {
+    await close(server); app.db.close(); fs.rmSync(root, { recursive: true, force: true });
+  }
+});

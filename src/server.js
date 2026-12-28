@@ -280,7 +280,11 @@ export function createApp(options = {}) {
       memoryMb: spec.memoryMb ?? 256,
       checkerType: spec.checkerType || 'default',
       type: spec.type || 'default',
-      needsJudge: spec.type === 'remote_judge' ? !spec.remote?.target : (!spec.cases || spec.cases.length === 0),
+      needsJudge: spec.type === 'remote_judge' ? !spec.remote?.target
+        : spec.type === 'objective' ? false : (!spec.cases || spec.cases.length === 0),
+      objective: spec.type === 'objective',
+      options: spec.type === 'objective' && Array.isArray(spec.options)
+        ? spec.options.map((o) => ({ key: o.key, text: o.text })) : [],
       remote: spec.remote || null,
       remoteDomain: spec.remoteDomain || null,
       remotePid: spec.remotePid || null,
@@ -1414,12 +1418,31 @@ export function createApp(options = {}) {
       if (!p || !problemAccess(p, user).visible) fail(404, '题目不存在');
       if (p.status !== 'published' && !canManageProblem(p, user)) fail(409, '题目尚未发布，不能提交');
       const spec = decodeJson(p.spec);
-      if (spec.type === 'remote_judge') {
+      if (spec.type === 'objective') {
+        if (!Array.isArray(spec.options) || spec.options.length < 2 || !spec.options.some((o) => o.key === spec.answer)) {
+          fail(409, '客观题缺少有效选项或答案');
+        }
+      } else if (spec.type === 'remote_judge') {
         if (!hydroConfigured(settings.hydro)) fail(409, '尚未配置 Hydro 远程评测，请联系管理员');
       } else if (!judgeConfigured(settings)) {
         fail(409, '尚未配置本地评测服务，请联系管理员');
       }
       const body = await readJson(req);
+      if (spec.type === 'objective') {
+        const answer = String(body.answer ?? '').trim().toUpperCase();
+        if (!spec.options.some((o) => o.key === answer)) fail(422, '请选择有效选项');
+        const correct = answer === spec.answer;
+        const verdict = correct ? 'accepted' : 'wrong_answer';
+        const score = correct ? 100 : 0;
+        const id = uid('sub');
+        const message = `正确答案：${spec.answer}` + (spec.explanation ? `\n${spec.explanation}` : '');
+        db.prepare(`INSERT INTO submissions (id,contest,problem,uid,code,language,status,score,verdict,detailed,created,submitted_at,source,mode)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, '', p.id, user.id, answer, 'objective', 'done', score, verdict,
+          json({ cases: [], message, objective: true }), nowFn(), nowFn(), 'practice', 'full');
+        const submission = db.prepare('SELECT * FROM submissions WHERE id=?').get(id);
+        recordAttempt(submission, p, verdict, score);
+        return submissionJson(submission);
+      }
       if (typeof body.code !== 'string' || !body.code.trim() || body.code.length > 512 * 1024) fail(422, '代码不能为空且不超过 512 KiB');
       const language = ['c++17', 'c++14', 'python3'].includes(body.language) ? body.language : 'c++17';
       const id = uid('sub');
@@ -1445,6 +1468,35 @@ export function createApp(options = {}) {
       const statement = typeof body.statement === 'string' ? body.statement.trim() : '';
       if (title.length < 2 || title.length > 120) fail(422, '题目名称需要 2–120 个字符');
       if (!statement || statement.length > 60000) fail(422, '题面不能为空且不超过 60000 个字符');
+      if (body.type === 'objective') {
+        const rawOptions = Array.isArray(body.options) ? body.options : [];
+        if (rawOptions.length < 2 || rawOptions.length > 8) fail(422, '客观题需要 2–8 个选项');
+        const options = rawOptions.map((item, index) => {
+          const key = String(item?.key ?? String.fromCharCode(65 + index)).trim().toUpperCase();
+          const text = String(typeof item === 'string' ? item : item?.text ?? '').trim();
+          if (!/^[A-H]$/.test(key) || !text || text.length > 1000) fail(422, `第 ${index + 1} 个选项无效`);
+          return { key, text };
+        });
+        if (new Set(options.map((o) => o.key)).size !== options.length) fail(422, '客观题选项字母重复');
+        const answer = String(body.answer ?? '').trim().toUpperCase();
+        if (!options.some((o) => o.key === answer)) fail(422, '请选择正确答案选项');
+        const explanation = typeof body.explanation === 'string' ? body.explanation.trim().slice(0, 8000) : '';
+        let pid = typeof body.pid === 'string' && body.pid.trim() ? body.pid.trim() : null;
+        if (pid && !/^[A-Za-z][A-Za-z0-9_-]{1,19}$/.test(pid)) fail(422, '题目 UID 需以字母开头，2–20 位字母数字下划线');
+        if (pid && db.prepare('SELECT 1 FROM problems WHERE pid=?').get(pid)) fail(409, `题目 UID ${pid} 已存在`);
+        if (!pid) {
+          do { pid = 'O' + crypto.randomBytes(3).toString('hex').toUpperCase(); }
+          while (db.prepare('SELECT 1 FROM problems WHERE pid=?').get(pid));
+        }
+        const id = uid('p');
+        const spec = { type: 'objective', options, answer, explanation, timeMs: 0, memoryMb: 0, samples: [] };
+        const source = `用户自建客观题（${user.name}）`;
+        const license = String(body.license || '用户自建原创，保留所有权利').slice(0, 160);
+        db.prepare(`INSERT INTO problems (id,pid,title,statement,spec,package_path,source,license,status,created,owner)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(id, pid, title, statement, json(spec), null, source, license, 'draft', nowFn(), user.id);
+        audit(db, user.id, 'problem.create.objective', { problemId: id, pid });
+        return problemPublic(db.prepare('SELECT * FROM problems WHERE id=?').get(id), true, true);
+      }
       const timeMs = Number(body.timeMs ?? 1000);
       const memoryMb = Number(body.memoryMb ?? 256);
       if (!Number.isInteger(timeMs) || timeMs < 100 || timeMs > 60000) fail(422, '时间限制需为 100–60000 ms 的整数');
@@ -1559,7 +1611,11 @@ export function createApp(options = {}) {
       const p = problemRow(m[1]);
       if (!p) fail(404, '题目不存在');
       const spec = decodeJson(p.spec);
-      if (spec.type === 'remote_judge') {
+      if (spec.type === 'objective') {
+        if (!Array.isArray(spec.options) || spec.options.length < 2 || !spec.options.some((o) => o.key === spec.answer)) {
+          fail(409, '客观题缺少有效选项或答案');
+        }
+      } else if (spec.type === 'remote_judge') {
         if (!spec.remote?.target || !spec.remote?.subType) fail(409, '远程评测题缺少 target/subType');
         if (!hydroConfigured(settings.hydro)) fail(409, '请先在管理台配置 Hydro 远程评测服务（URL、域和机器人账号/Cookie），再发布远程题');
       } else {
@@ -1675,6 +1731,22 @@ export function createApp(options = {}) {
       const body = await readJson(req);
       const problem = problemRow(body.problemId);
       if (!problem || !db.prepare('SELECT 1 FROM problemsets WHERE contest=? AND problem=?').get(c.id, problem.id)) fail(422, '题目不在本场比赛中');
+      const problemSpec = decodeJson(problem.spec);
+      if (problemSpec.type === 'objective') {
+        const answer = String(body.answer ?? '').trim().toUpperCase();
+        if (!Array.isArray(problemSpec.options) || !problemSpec.options.some((o) => o.key === answer)) fail(422, '请选择有效选项');
+        const correct = answer === problemSpec.answer;
+        const verdict = correct ? 'accepted' : 'wrong_answer';
+        const score = correct ? 100 : 0;
+        const id = uid('sub');
+        const message = `正确答案：${problemSpec.answer}` + (problemSpec.explanation ? `\n${problemSpec.explanation}` : '');
+        db.prepare(`INSERT INTO submissions (id,contest,problem,uid,code,language,status,score,verdict,detailed,created,submitted_at,source,mode)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, c.id, problem.id, user.id, answer, 'objective', 'done', score, verdict,
+          json({ cases: [], message, objective: true }), nowFn(), current, 'web', 'full');
+        const submission = db.prepare('SELECT * FROM submissions WHERE id=?').get(id);
+        recordAttempt(submission, problem, verdict, score);
+        return { id, status: 'done', verdict, score };
+      }
       if (typeof body.code !== 'string' || !body.code.trim() || body.code.length > 512 * 1024) fail(422, '代码不能为空且不超过 512 KiB');
       const language = ['c++17', 'c++14', 'python3'].includes(body.language) ? body.language : 'c++17';
       const id = uid('sub');
