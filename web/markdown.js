@@ -13,6 +13,58 @@ function decodeEntities(value) {
     .replace(/&quot;/gi, '"').replace(/&#39;|&apos;/gi, "'").replace(/&amp;/gi, '&');
 }
 
+const HTML_TAGS = new Set([
+  'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'br', 'hr', 'strong', 'b', 'em', 'i', 'u', 's', 'del',
+  'code', 'pre', 'blockquote', 'ul', 'ol', 'li', 'a', 'img', 'table', 'thead', 'tbody', 'tr', 'th', 'td',
+  'div', 'span', 'sup', 'sub',
+]);
+const VOID_TAGS = new Set(['br', 'hr', 'img']);
+
+function safeUrl(raw, image = false) {
+  const value = String(raw || '').trim();
+  if (/^https?:\/\//i.test(value)) return value;
+  if (image && /^data:image\/(?:png|jpeg|jpg|gif|webp);base64,[a-z0-9+/=\s]+$/i.test(value)) return value;
+  return '';
+}
+
+function attrValue(attrs, name) {
+  const re = new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i');
+  const m = re.exec(attrs);
+  return m ? (m[1] ?? m[2] ?? m[3] ?? '') : '';
+}
+
+/** Render the HTML subset used by Hydro packages without allowing active content. */
+export function sanitizeHtml(source) {
+  let html = String(source ?? '').replace(/\r\n?/g, '\n');
+  html = html.replace(/<!--[\s\S]*?-->/g, '');
+  html = html.replace(/<(script|style|iframe|object|embed|svg|math)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '');
+  const parts = html.split(/(<\/?[A-Za-z][^>]*>)/g);
+  return parts.map((part) => {
+    if (!part.startsWith('<')) return escapeHtml(decodeEntities(part));
+    const m = /^<(\/?)([A-Za-z][A-Za-z0-9]*)([\s\S]*?)>$/.exec(part);
+    if (!m) return escapeHtml(decodeEntities(part));
+    const closing = !!m[1];
+    const tag = m[2].toLowerCase();
+    if (!HTML_TAGS.has(tag)) return '';
+    if (closing) return VOID_TAGS.has(tag) ? '' : `</${tag}>`;
+    let attrs = '';
+    if (tag === 'a') {
+      const href = safeUrl(attrValue(m[3], 'href'));
+      if (!href) return '';
+      attrs = ` href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer"`;
+    } else if (tag === 'img') {
+      const src = safeUrl(attrValue(m[3], 'src'), true);
+      if (!src) return '';
+      const alt = attrValue(m[3], 'alt');
+      attrs = ` src="${escapeHtml(src)}" alt="${escapeHtml(alt)}" loading="lazy"`;
+    } else if (tag === 'code') {
+      const cls = attrValue(m[3], 'class');
+      if (/^language-[A-Za-z0-9_+-]+$/.test(cls)) attrs = ` class="${cls}"`;
+    }
+    return `<${tag}${attrs}>`;
+  }).join('');
+}
+
 function inline(raw) {
   let text = escapeHtml(decodeEntities(raw));
   const codeSpans = [];
@@ -30,6 +82,10 @@ function inline(raw) {
 
 export function renderMarkdown(source) {
   const lines = String(source ?? '').replace(/\r\n?/g, '\n').split('\n');
+  // Hydro packages usually ship problem statements as HTML blocks.
+  if (/(?:<\/?(?:h[1-6]|p|pre|ul|ol|li|blockquote|table|div)\b)/i.test(source ?? '')) {
+    return sanitizeHtml(source);
+  }
   const out = [];
   let paragraph = [];
   let listType = null;
