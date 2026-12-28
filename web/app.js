@@ -332,9 +332,9 @@ async function renderProblems() {
   const box = el('section');
   const actions = el('div', { class: 'actions' });
   actions.appendChild(button('＋ 创建题目', problemDialog));
+  actions.appendChild(button('导入洛谷题目', luoguDialog));
   if (state.user.role === 'admin') {
     actions.appendChild(button('导入 Hydro ZIP', importDialog));
-    actions.appendChild(button('抓取洛谷题面', luoguDialog));
   }
   box.appendChild(el('div', { class: 'intro' },
     el('div', {}, el('p', { class: 'eyebrow' }, 'PROBLEM SET'), el('h1', {}, '用有来源的题练扎实'),
@@ -436,24 +436,25 @@ function problemDialog() {
 }
 
 function luoguDialog() {
-  const uid = input({ placeholder: '例如 P1001；多个题号用空格或逗号分隔' });
+  const uid = input({ placeholder: '例如 P1001-P1010 或 1001-1010；多个题目用空格或逗号分隔，最多 99 道' });
   const license = input({ placeholder: '授权/许可说明，例如：已获授权自用 / 个人学习引用' });
   const authorized = input({ type: 'checkbox' });
-  const submit = button('抓取并保存为草稿', async () => {
+  const submit = button('导入并让 AI 生成测试数据', async () => {
     try {
       if (!authorized.checked) throw new Error('请先确认题面使用授权');
       if (!license.value.trim()) throw new Error('请填写授权/许可说明');
-      const r = await api('/api/admin/luogu/import', { method: 'POST', body: {
+      const r = await api('/api/luogu/import', { method: 'POST', body: {
         uids: uid.value.trim(), license: license.value.trim(), authorized: authorized.checked,
       } });
       closeModal();
-      toast(`已将 ${r.imported} 道洛谷题保存为草稿${r.skipped ? `（跳过 ${r.skipped} 道）` : ''}；仍需配置 Hydro 远程评测后发布`);
+      const aiText = !r.aiConfigured ? '；未配置 AI 模型，已保存为无测试点草稿' : (r.aiErrors?.length ? `；AI 生成失败 ${r.aiErrors.length} 道` : '；AI 已生成测试数据（需复核）');
+      toast(`已导入 ${r.imported} 道洛谷题${r.skipped ? `（跳过 ${r.skipped} 道）` : ''}${aiText}`);
       location.hash = '#/problems'; route();
     } catch (e) { handleError(e); }
   });
-  openModal('从洛谷抓取题面（管理员）', el('div', {},
-    notice('只读取公开题面，按题号逐个低速请求，不登录、不保存 Cookie、不绕过验证码/403/429。洛谷题面并非自动开放许可，请只为已获授权或允许个人学习引用的题目录入；题面会保存为 remote_judge 草稿，需配置 Hydro 后才能评测。', 'warn'),
-    field('洛谷题号', uid), field('授权/许可说明', license),
+  openModal('导入洛谷题目', el('div', {},
+    notice('支持单个题号、多个题号或范围（如 P1001-P1010、1001-1010），一次最多 99 道。只读取公开题面，按题号逐个低速请求，不登录、不保存 Cookie、不绕过验证码/403/429。洛谷题目按本地题保存，不使用远端评测；若已配置 AI 模型，会自动让 AI 生成测试数据，生成结果未经独立验题，发布前请复核。洛谷题面并非自动开放许可，请只导入已获授权或允许个人学习引用的题目。', 'warn'),
+    field('洛谷题号 / 范围（最多 99 道）', uid), field('授权/许可说明', license),
     el('label', { class: 'field inline' }, authorized, '我已获得该题面的使用授权，或仅在允许的个人学习范围内引用'),
     submit));
 }
