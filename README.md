@@ -8,7 +8,7 @@ Yoho Online Judge（简称 Yoho OJ）是一个自用信息学练习与比赛原�
 - **Hydro 题包导入**：支持单题或合集 ZIP（例如 `ybtbas.zip` 这种一个目录一道题、内含数百道题的 Hydro 题包），也支持带目录条目的普通 ZIP。普通程序题会解析本地 `.in/.out` 测试数据；`type: remote_judge` 题（`subType` + `target`）会解析为远程题草稿。两类题都先保存为草稿，管理员检查后再发布；自定义 checker / interactive 题仍会明确拒绝，不会误用。
 - **用户自建题目与题目附件**：任意已登录用户可以创建题目草稿（Markdown 题面、时间/内存限制、可选文件 IO、测试点），创建者或管理员可以替换本地测试点。题目的创建者或管理员可以上传附件（单个不超过 8 MiB、每题最多 20 个），有权查看该题的用户可以下载；草稿只对创建者和管理员可见。普通用户创建的题目需要管理员发布。
 - **Hydro 远程评测**：管理台可配置 Hydro 站点 URL、域 ID、机器人账号 / 密码或登录 Cookie。`remote_judge` 题提交时由 Yoho 登录 Hydro、调用题目的提交接口并轮询记录，按 Hydro 状态码映射为 AC / WA / TLE / MLE / RE / CE；不会在 Yoho Web 进程执行远程题的代码。题包 `target` 中的题号作为默认 Hydro 题目 UID，管理员可在题目页覆盖 Hydro 域/题目 UID。需要在目标 Hydro 上已经配置对应的远程评测 provider（例如 ybtbas / luogu）和可用机器人账号。
-- **在线做题 / IDE / Markdown / AI 测点**：题库中的已发布题目可直接在线提交并立即返回结果（标准 IO 或题目自己配置的文件 IO）；比赛提交页和题库做题页内置离线 CodeMirror 编辑器（行号、语法高亮、括号匹配、自动缩进、语言切换、Ctrl+Enter 提交）。题面由内置 Markdown 渲染器排版显示并转义原始 HTML。管理员/题目创建者可以让 AI 根据题面与标程思路生成 10–20 组测试点（会替换旧测试点，必须显式确认，界面会标记“AI 生成、尚未独立验题”）。CSP 赛制仍强制文件 IO；题库练习和普通赛制允许标准 IO。
+- **在线做题 / IDE / Markdown / AI 测点**：题库中的已发布题目可直接在线提交并立即返回结果（标准 IO；CSP 赛制按题目配置使用文件 IO）；比赛提交页和题库做题页内置离线 CodeMirror 编辑器（行号、语法高亮、括号匹配、自动缩进、语言切换、Ctrl+Enter 提交）。题面由内置 Markdown 渲染器排版显示；Hydro 的 HTML 题面会经过安全白名单清洗（保留标题、段落、样例代码块等，移除脚本和事件属性）。管理员/题目创建者可以让 AI 根据题面与标程思路生成 10–20 组测试点（会替换旧测试点，必须显式确认，界面会标记“AI 生成、尚未独立验题”）。CSP 赛制仍强制文件 IO；题库练习和普通赛制允许标准 IO。
 - **洛谷题目导入（本地 AI 生成测试数据）**：已登录用户可在题库页输入单个题号、多个题号或题号范围（如 `P1001-P1010`、`1001-1010`），一次最多 **99 道**；保存为本地普通程序题草稿，不使用远端评测。若已配置 AI 模型，导入时自动让 AI 根据题面生成测试数据并标记“AI 生成、尚未独立验题”；未配置 AI 或生成失败时仍保存草稿，可稍后在题目页手动触发 AI 生成。必须填写授权/许可说明并确认授权。实现不登录洛谷、不保存 Cookie、不绕过验证码/403/429；洛谷题面并非自动开放许可，请只导入允许自用或个人学习引用的内容。
 - **比赛题目 UID 与可见性**：创建/编辑比赛时必须输入题目 UID（题号或内部 UID，逗号/空格/换行分隔），后端校验题目存在且已发布。比赛可选择可见性：`public`（公开，未开始仅隐藏题面）、`contestants`（结束前仅管理员和本场参赛者可见）、`after_end`（结束前所有人不可见，管理员可预览）。隐藏策略同时作用于题库、题面、附件下载、提交、榜单/提交列表接口，不只是前端遮罩。
 - **知识图谱**：14 个内置知识点及先修关系；按真实评测结果区分待验证 / 薄弱 / 练习中 / 较稳定；提供每日训练计划草案（规则或 AI 起草，人工确认后生效）。
@@ -106,3 +106,13 @@ node src/collector.js \
 ### 部署
 
 仓库的 `.github/workflows/deploy.yml` 会把通过 CI 的 `main` 推送到服务器 `DEPLOY_PATH`（默认 `/opt/yoho-oj`），然后依次尝试 `pm2 restart all`、`docker compose up -d --build` 或 `systemctl restart yoho-oj`。仓库自带 `docker-compose.yml`；服务器需要 Docker Compose 插件，复制 `.env.example` 为 `.env` 填入模型/评测配置（可选）。默认端口 3000；对外提供服务时建议放在 HTTPS 反向代理之后，并设置 `YOHO_COOKIE_SECURE=1`。
+
+Linux 目标服务器使用 PM2 常驻 Yoho Web、评测适配器和 go-judge（`tools/ecosystem.config.cjs`）；首次启用执行一次：
+
+```bash
+sudo python3 /opt/yoho-oj/tools/setup-pm2.py
+pm2 list
+pm2 save
+```
+
+脚本只停止这三个 Yoho 进程，不会动 Hydro 或 MongoDB；随后由 PM2 启动并注册 systemd 开机恢复。`pm2 restart all --update-env` 会同时重启 Hydro、Yoho Web、judge-service 和 go-judge，因此 GitHub Actions 自动部署会加载新代码。Hydro OJ（`hydrooj-yoho`）单独由 PM2 管理；服务器部署后应确认 `http://127.0.0.1:3000/api/public/health`、`http://127.0.0.1:5051/health` 和 `http://127.0.0.1:8888/`。
