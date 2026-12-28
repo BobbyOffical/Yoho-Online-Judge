@@ -594,3 +594,47 @@ test('GESP 客观题：创建、发布、练习判分与比赛作答', async () 
     await close(server); app.db.close(); fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('LaTeX 公式离线渲染与 AI 批量打标签/难度', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yoho-classify-'));
+  const clock = { now: Date.parse('2026-12-28T10:00:00+08:00') };
+  const aiServer = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ difficulty: '提高+/省选-', concepts: ['dp', 'array'], reason: '需要动态规划' }) } }] }));
+  });
+  const aiBase = await listen(aiServer);
+  const app = createApp({ dir: path.join(root, 'data'), env: {}, now: () => clock.now });
+  const server = http.createServer(app.handle);
+  const base = await listen(server);
+  const admin = makeClient(base);
+  try {
+    const formula = renderMarkdown('已知 $a+b=10$，求 $$a\\times b$$ 的最大值。');
+    assert.match(formula, /class="katex"/);
+    assert.equal(formula.includes('$a+b=10$'), false);
+    const htmlFormula = renderMarkdown('<p>设 $n$ 为正整数，输出 $n \\bmod 2$。</p>');
+    assert.match(htmlFormula, /class="katex"/);
+    let r = await admin.call('/api/setup', { method: 'POST', body: { name: 'admin', password: 'correct-horse-battery' } });
+    admin.setSession(r.data);
+    r = await admin.call('/api/admin/ai', { method: 'POST', body: { endpoint: aiBase + '/v1', model: 'mock-classify', apiKey: 'test-key' } });
+    assert.equal(r.status, 200);
+    r = await admin.call('/api/problems', { method: 'POST', body: {
+      title: '带公式的测试题', statement: '给定 $n$，求 $n^2$。',
+      timeMs: 1000, memoryMb: 128, cases: [{ input: '2\n', output: '4\n' }],
+    } });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    const problemId = r.data.id;
+    assert.equal(r.data.difficulty, null);
+    r = await admin.call('/api/admin/classify-problems', { method: 'POST', body: { onlyMissing: true } });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.ok(r.data.classified >= 1);
+    r = await admin.call('/api/problems/' + problemId);
+    assert.equal(r.data.difficulty, '提高+/省选-');
+    assert.deepEqual(r.data.concepts.map((c) => c.id).sort(), ['array', 'dp']);
+    r = await admin.call('/api/problems/' + problemId);
+    assert.equal(r.data.difficulty, '提高+/省选-');
+  } finally {
+    await close(server); await close(aiServer); app.db.close(); fs.rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -1,4 +1,20 @@
-// Small, dependency-free Markdown renderer. Raw HTML is always escaped first.
+// Markdown/HTML renderer with offline KaTeX support. Raw HTML is escaped or allowlisted first.
+import katex from './vendor/katex/katex.min.mjs';
+
+export function renderMathText(raw) {
+  let text = escapeHtml(decodeEntities(raw));
+  const math = [];
+  const put = (html) => { math.push(html); return `\u0001${math.length - 1}\u0001`; };
+  const render = (tex, displayMode) => {
+    try { return put(katex.renderToString(tex, { displayMode, throwOnError: false, strict: 'ignore' })); }
+    catch { return escapeHtml(displayMode ? `$$${tex}$$` : `$${tex}$`); }
+  };
+  text = text.replace(/\$\$([\s\S]+?)\$\$/g, (_, tex) => render(tex.trim(), true));
+  text = text.replace(/\$([^\s$](?:[^$\n]*?[^\s$])?)\$/g, (_, tex) => render(tex.trim(), false));
+  text = text.replace(/\\\((.+?)\\\)/gs, (_, tex) => render(tex.trim(), false));
+  text = text.replace(/\\\[(.+?)\\\]/gs, (_, tex) => render(tex.trim(), true));
+  return text.replace(/\u0001(\d+)\u0001/g, (_, i) => math[Number(i)]);
+}
 export function escapeHtml(value) {
   return String(value ?? '')
     .replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
@@ -40,7 +56,7 @@ export function sanitizeHtml(source) {
   html = html.replace(/<(script|style|iframe|object|embed|svg|math)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '');
   const parts = html.split(/(<\/?[A-Za-z][^>]*>)/g);
   return parts.map((part) => {
-    if (!part.startsWith('<')) return escapeHtml(decodeEntities(part));
+    if (!part.startsWith('<')) return renderMathText(part);
     const m = /^<(\/?)([A-Za-z][A-Za-z0-9]*)([\s\S]*?)>$/.exec(part);
     if (!m) return escapeHtml(decodeEntities(part));
     const closing = !!m[1];
@@ -66,7 +82,7 @@ export function sanitizeHtml(source) {
 }
 
 function inline(raw) {
-  let text = escapeHtml(decodeEntities(raw));
+  let text = renderMathText(raw);
   const codeSpans = [];
   text = text.replace(/`([^`\n]+)`/g, (_, code) => {
     codeSpans.push(`<code>${escapeHtml(decodeEntities(code))}</code>`);
@@ -128,6 +144,7 @@ export function renderMarkdown(source) {
       continue;
     }
     if (/^\s*(?:---+|\*\*\*+|___+)\s*$/.test(line)) { closeAll(); out.push('<hr>'); continue; }
+    if (/^\s*\$\$[\s\S]+\$\$\s*$/.test(line)) { closeAll(); out.push(`<div class="math-block">${renderMathText(line.trim())}</div>`); continue; }
     const quoteMatch = /^\s*>\s?(.*)$/.exec(line);
     if (quoteMatch) { closeParagraph(); closeList(); quote.push(quoteMatch[1]); continue; }
     closeQuote();

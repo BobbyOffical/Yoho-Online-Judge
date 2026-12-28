@@ -336,6 +336,7 @@ async function renderProblems() {
   actions.appendChild(button('导入洛谷题目', luoguDialog));
   if (state.user.role === 'admin') {
     actions.appendChild(button('导入 Hydro ZIP', importDialog));
+    actions.appendChild(button('AI 批量打标签/难度', classifyProblemsDialog));
   }
   box.appendChild(el('div', { class: 'intro' },
     el('div', {}, el('p', { class: 'eyebrow' }, 'PROBLEM SET'), el('h1', {}, '用有来源的题练扎实'),
@@ -349,11 +350,13 @@ async function renderProblems() {
       el('div', { class: 'actions' },
         pill(p.status === 'published' ? '已发布' : '草稿', p.status === 'published' ? 'ready' : 'warn'),
         p.aiDraft ? pill('AI 草稿', 'warn') : null,
+        p.difficulty ? pill(`难度：${p.difficulty}`, 'warn') : (state.user.role === 'admin' ? pill('未分类', 'warn') : null),
         p.type === 'objective' ? pill('客观题', 'ready') : null,
         p.type === 'remote_judge' ? pill('Hydro 远程评测', 'warn') : null,
         p.needsJudge && p.type !== 'remote_judge' ? pill('缺测试数据', 'error') : null));
     const meta = el('div', { class: 'actions', style: 'margin-top:10px' },
       p.type === 'objective' ? pill('单选题') : pill(p.fileIo ? `文件 IO：${p.fileIo}.in / ${p.fileIo}.out` : '标准 IO'),
+      p.difficulty ? pill(`难度 ${p.difficulty}`) : null,
       p.type === 'objective' ? null : pill(`${p.timeMs} ms / ${p.memoryMb} MiB`),
       p.type === 'objective' ? pill(`${p.options?.length || 0} 个选项`) : pill(p.type === 'remote_judge' ? (p.remote?.target || '远程目标未设置') : `${p.casesCount} 个测试点`),
       ...p.concepts.map((c) => pill(c.name)));
@@ -369,6 +372,27 @@ async function base64FromFile(file) {
   const chunk = 0x8000;
   for (let i = 0; i < buf.length; i += chunk) binary += String.fromCharCode(...buf.subarray(i, i + chunk));
   return btoa(binary);
+}
+
+function classifyProblemsDialog() {
+  const onlyMissing = input({ type: 'checkbox', checked: true });
+  const output = el('div');
+  const submit = button('开始 AI 分类', async () => {
+    try {
+      submit.disabled = true;
+      output.replaceChildren(notice('AI 正在逐个分析题目，题目多时需要几分钟…'));
+      const r = await api('/api/admin/classify-problems', { method: 'POST', body: { onlyMissing: onlyMissing.checked, limit: 100 } });
+      output.replaceChildren(notice(`已分析 ${r.total} 道：成功 ${r.classified} 道，失败 ${r.errors.length} 道。`, r.errors.length ? 'warn' : ''));
+      toast(`AI 分类完成：${r.classified}/${r.total}`); route();
+    } catch (e) {
+      output.replaceChildren(notice(e.message, 'error'));
+      submit.disabled = false;
+    }
+  });
+  openModal('AI 批量打标签 / 难度', el('div', {},
+    notice('会给题目打上难度（入门 / 普及- / 普及 / 普及+/提高- / 提高+/省选- / 省选 / NOI / NOI+ / CTSC / CANT）和知识点。默认只处理还没有难度的题目，最多一次 100 道；可以多次执行。', 'warn'),
+    el('label', { class: 'field inline' }, onlyMissing, '只处理未分类题目'),
+    submit, output));
 }
 
 function importDialog() {
@@ -587,6 +611,7 @@ async function renderProblem(id) {
   main.appendChild(attachments);
   const side = el('div', { class: 'stack' });
   const meta = softCard(el('h3', {}, '评测信息'),
+    el('p', {}, `难度：${p.difficulty || '未分类'}`),
     p.type === 'objective'
       ? el('p', {}, `客观题（单选题） · ${p.options?.length || 0} 个选项`)
       : p.type === 'remote_judge'
@@ -797,9 +822,31 @@ function contestDialog(existing = null) {
   const freezeMin = input({ type: 'number', placeholder: '留空表示不封榜', value: existing?.freeze != null ? Math.round((existing.end - existing.freeze) / 60000) : '' });
   const maxAttempts = input({ type: 'number', min: 1, max: 1000, placeholder: '留空表示不限次数', value: existing?.maxAttempts ?? '' });
   const initialUids = existing ? (existing.problems || []).map((p) => p.pid || p.id).join(' ') : '';
-  const problemUid = input({ id: 'contestProblemUids', list: 'problemUidOptions', value: initialUids, placeholder: '输入题目 UID，例如 P1001 P1002（空格/逗号/换行分隔）' });
+    const problemUid = input({ id: 'contestProblemUids', list: 'problemUidOptions', value: initialUids, placeholder: '输入题目 UID，例如 P1001 P1002（空格/逗号/换行分隔）' });
   const datalist = el('datalist', { id: 'problemUidOptions' },
     ...(state.problemList || []).filter((p) => p.status === 'published').map((p) => el('option', { value: p.pid }, `${p.pid} · ${p.title}`)));
+  const problemRisk = select([
+    ['all', '全部已发布题目'],
+    ['easy', '入门 / 普及- / 普及'],
+    ['medium', '普及+/提高- / 提高+/省选-'],
+    ['noi', '省选 / NOI / NOI+ / CTSC / CANT'],
+    ['unclassified', '未分类题目'],
+  ], 'all');
+  const riskButtons = el('div', { class: 'actions' });
+  for (const [key, label] of [['easy', '加入入门/普及题'], ['medium', '加入提高题'], ['noi', '加入 NOI 级题'], ['unclassified', '加入未分类题']]) {
+    riskButtons.appendChild(button(label, () => {
+      const risk = key;
+      const chosen = (state.problemList || []).filter((p) => p.status === 'published' && (
+        risk === 'unclassified' ? !p.difficulty
+          : risk === 'easy' ? ['入门', '普及-', '普及'].includes(p.difficulty)
+          : risk === 'medium' ? ['普及+/提高-', '提高+/省选-'].includes(p.difficulty)
+          : ['省选', 'NOI', 'NOI+', 'CTSC', 'CANT'].includes(p.difficulty)));
+      const current = new Set(problemUid.value.split(/[\s,，;；]+/).filter(Boolean));
+      for (const p of chosen) current.add(p.pid);
+      problemUid.value = [...current].join(' ');
+      toast(`已加入 ${chosen.length} 道（${label}）`);
+    }, 'btn ghost mini'));
+  }
   const visibility = select([
     ['public', '公开：未开始时只隐藏题面，题库可见'],
     ['contestants', '比赛结束前仅管理员和本场参赛者可见'],
@@ -838,7 +885,21 @@ function contestDialog(existing = null) {
     el('label', { class: 'field inline' }, publish, '发布并允许提交'),
     el('label', { class: 'field inline' }, collector, 'CSP：使用本地文件夹收卷（赛前把题目配置为文件 IO）'),
     field('题目 UID（必填，已发布题目；可输入题号或内部 UID）', problemUid), datalist,
-    el('p', { class: 'small muted' }, '下面列出可用于提示的已发布题目；你仍需要输入 UID，系统会校验题目存在且已发布。'),
+    el('p', { class: 'small muted' }, `按题库当前难度筛选（共 ${(state.problemList || []).filter((p) => p.status === 'published').length} 道已发布题）；输入框仍可手动编辑 UID。`),
+    riskButtons,
+    field('查看某难度区间的已发布题目', el('div', {}, problemRisk, button('加入该区间全部题目', () => {
+        const risk = problemRisk.value;
+        const chosen = (state.problemList || []).filter((p) => {
+          if (p.status !== 'published') return false;
+          if (risk === 'all') return true;
+          if (risk === 'easy') return ['入门', '普及-', '普及'].includes(p.difficulty);
+          if (risk === 'medium') return ['普及+/提高-', '提高+/省选-'].includes(p.difficulty);
+          if (risk === 'noi') return ['省选', 'NOI', 'NOI+', 'CTSC', 'CANT'].includes(p.difficulty);
+          return !p.difficulty;
+        });
+        problemUid.value = [...new Set([...problemUid.value.split(/[\s,，;；]+/).filter(Boolean), ...chosen.map((p) => p.pid)])].join(' ');
+        toast(`已加入 ${chosen.length} 道（${chosen[0]?.difficulty || '未分类'}）`);
+      }, 'btn ghost mini'))),
     field('题目可见性', visibility),
     el('p', { class: 'small muted' }, '“比赛结束前不可见”会隐藏题面、标题、附件和提交入口；管理员始终可以预览。'),
     submit));
