@@ -468,6 +468,14 @@ test('题库标准 IO 做题、CSP 仍要求文件 IO、AI 生成测试数据与
     assert.match(rendered, /<pre><code>int main\(\) \{ return 0; \}<\/code><\/pre>/);
     assert.equal(rendered.includes('<script>'), false);
     assert.match(rendered, /&lt;script&gt;/);
+    const hydroHtml = renderMarkdown('<h2>说明</h2><pre><code class="language-input1">无</code></pre><pre><code class="language-output1">a=22\nb=20</code></pre><script>alert(1)</script>');
+    assert.match(hydroHtml, /<h2>说明<\/h2>/);
+    assert.match(hydroHtml, /<pre><code class="language-input1">无<\/code><\/pre>/);
+    assert.match(hydroHtml, /a=22\nb=20/);
+    assert.equal(hydroHtml.includes('<script'), false);
+    const evilHtml = renderMarkdown('<p onclick="x()">ok</p><img src="javascript:alert(1)"><a href="javascript:alert(2)">x</a>');
+    assert.equal(evilHtml.includes('onclick'), false);
+    assert.equal(evilHtml.includes('javascript:'), false);
   } finally {
     await close(server); await close(judgeServer); await close(aiServer); app.db.close(); fs.rmSync(root, { recursive: true, force: true });
   }
