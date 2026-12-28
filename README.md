@@ -13,7 +13,7 @@ Yoho Online Judge（简称 Yoho OJ）是一个自用信息学练习与比赛原�
 - **比赛题目 UID 与可见性**：创建/编辑比赛时必须输入题目 UID（题号或内部 UID，逗号/空格/换行分隔），后端校验题目存在且已发布。比赛可选择可见性：`public`（公开，未开始仅隐藏题面）、`contestants`（结束前仅管理员和本场参赛者可见）、`after_end`（结束前所有人不可见，管理员可预览）。隐藏策略同时作用于题库、题面、附件下载、提交、榜单/提交列表接口，不只是前端遮罩。
 - **知识图谱**：14 个内置知识点及先修关系；按真实评测结果区分待验证 / 薄弱 / 练习中 / 较稳定；提供每日训练计划草案（规则或 AI 起草，人工确认后生效）。
 - **AI 助教**：兼容 OpenAI Chat Completions 的模型；仅发送所选题目、代码片段和问题获取提示，不直接改成绩。
-- **AI 管理员**：每天按北京时间创建训练计划、原创题草稿、合法题包抓取任务；**默认进入待确认队列**，管理员批准后才执行。开启自动批准需明确手动配置。抓题只接受 HTTPS 且必须填写授权/许可证说明。
+- **AI 管理员**：每天按北京时间创建训练计划、原创题草稿、合法题包抓取任务；**默认进入待确认队列**，管理员批准后才执行。原创题任务在生成题面/标程思路后会继续让 AI 生成测试点（最多 30 组，标记为 AI 生成、待复核）；若测点生成失败仍保留题目草稿并在任务结果中记录错误。开启自动批准需明确手动配置。抓题只接受 HTTPS 且必须填写授权/许可证说明。
 - **考试目标与自动排赛**：添加 GESP / CSP 目标日期后，距考试不足 5 天时从首次触发日算起每 2 天创建一场模拟赛**草稿**（管理员补题目并发布）。
 - **四套赛制**：`src/scoring.js` 独立计算 ICPC（首 AC、罚时、封榜）、IOI（points / full）、CSP / GESP（每题最高分累加）；比赛结束后由管理员触发统一评测。
 - **CSP 本地收卷**：本地收码器 `src/collector.js`；只有服务器时钟确认考试结束后才扫描指定根目录并上传，上传按考号、题号、文件内容哈希去重，并保留本地快照。
@@ -116,3 +116,14 @@ pm2 save
 ```
 
 脚本只停止这三个 Yoho 进程，不会动 Hydro 或 MongoDB；随后由 PM2 启动并注册 systemd 开机恢复。`pm2 restart all --update-env` 会同时重启 Hydro、Yoho Web、judge-service 和 go-judge，因此 GitHub Actions 自动部署会加载新代码。Hydro OJ（`hydrooj-yoho`）单独由 PM2 管理；服务器部署后应确认 `http://127.0.0.1:3000/api/public/health`、`http://127.0.0.1:5051/health` 和 `http://127.0.0.1:8888/`。
+
+### 备份与恢复
+
+安装每日 03:30（北京时间，systemd `Persistent=true`）备份定时器：
+
+```bash
+sudo bash /opt/yoho-oj/tools/install-backup.sh
+systemctl list-timers yoho-backup.timer
+```
+
+`tools/backup-data.py` 使用 SQLite backup API 生成一致快照，并把 `packages/`、`attachments/`、`csp/`、`drafts/` 一起打包为 `/opt/yoho-backups/yoho-YYYYMMDD-HHMMSS.tar.gz`（保留最近 14 份；若服务器有 `mongodump`，同时备份 `hydro_yoho` MongoDB 数据库）。恢复时先停止 `pm2 stop yoho-web`，将归档内 `yoho.sqlite` 及数据目录恢复到 `YOHO_DATA`，再 `pm2 start yoho-web`；恢复前请先另存当前数据。
