@@ -106,7 +106,7 @@ node src/collector.js \
 
 ### 部署
 
-仓库的 `.github/workflows/deploy.yml` 会把通过 CI 的 `main` 推送到服务器 `DEPLOY_PATH`（默认 `/opt/yoho-oj`），然后依次尝试 `pm2 restart all`、`docker compose up -d --build` 或 `systemctl restart yoho-oj`。仓库自带 `docker-compose.yml`；服务器需要 Docker Compose 插件，复制 `.env.example` 为 `.env` 填入模型/评测配置（可选）。默认端口 3000；对外提供服务时建议放在 HTTPS 反向代理之后，并设置 `YOHO_COOKIE_SECURE=1`。
+仓库的 `.github/workflows/deploy.yml` 会把通过 CI 的 `main` 推送到服务器 `DEPLOY_PATH`（默认 `/opt/yoho-oj`），然后依次尝试 `pm2 restart all`、`docker compose up -d --build` 或 `systemctl restart yoho-oj`。仓库自带 `docker-compose.yml`；服务器需要 Docker Compose 插件，复制 `.env.example` 为 `.env` 填入模型/评测配置（可选）。默认端口 3000；对外提供服务时建议放在 HTTPS 反向代理之后，并设置 `YOHO_COOKIE_SECURE=1`。仓库提供 `tools/https-proxy.mjs` + `tools/setup-https.sh`（自签 IP 证书、HTTP→HTTPS 跳转、设置 X-Forwarded-Proto）；有域名时建议换用受信任证书。
 
 Linux 目标服务器使用 PM2 常驻 Yoho Web、评测适配器和 go-judge（`tools/ecosystem.config.cjs`）；首次启用执行一次：
 

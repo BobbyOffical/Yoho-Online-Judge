@@ -1,8 +1,8 @@
+const fs = require('fs');
 const repo = process.env.YOHO_REPO_DIR || '/opt/yoho-oj';
 const judgeDir = process.env.YOHO_JUDGE_DIR || '/opt/yoho-judge';
 
-module.exports = {
-  apps: [
+const apps = [
     {
       name: 'yoho-web',
       script: repo + '/src/server.js',
@@ -48,5 +48,29 @@ module.exports = {
       restart_delay: 2000,
       time: true,
     },
-  ],
-};
+];
+
+if (process.env.YOHO_ENABLE_HTTPS === '1'
+  || (fs.existsSync('/etc/yoho-tls/yoho.crt') && fs.existsSync('/etc/yoho-tls/yoho.key'))) {
+  apps.push({
+    name: 'yoho-https',
+    script: repo + '/tools/https-proxy.mjs',
+    cwd: repo,
+    interpreter: '/usr/bin/node',
+    autorestart: true,
+    max_restarts: 20,
+    restart_delay: 2000,
+    time: true,
+    env: {
+      NODE_ENV: 'production',
+      YOHO_HTTPS_PORT: '443',
+      YOHO_HTTP_PORT: '80',
+      YOHO_UPSTREAM_HOST: '127.0.0.1',
+      YOHO_UPSTREAM_PORT: '3000',
+      YOHO_TLS_CERT: '/etc/yoho-tls/yoho.crt',
+      YOHO_TLS_KEY: '/etc/yoho-tls/yoho.key',
+    },
+  });
+}
+
+module.exports = { apps };
