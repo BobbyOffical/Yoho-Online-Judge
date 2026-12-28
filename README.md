@@ -13,10 +13,24 @@ Yoho Online Judge（简称 Yoho OJ）是一个自用信息学练习与比赛原�
 - **四套赛制**：`src/scoring.js` 独立计算 ICPC（首 AC、罚时、封榜）、IOI（points / full）、CSP / GESP（每题最高分累加）；比赛结束后由管理员触发统一评测。
 - **CSP 本地收卷**：本地收码器 `src/collector.js`；只有服务器时钟确认考试结束后才扫描指定根目录并上传，上传按考号、题号、文件内容哈希去重，并保留本地快照。
 - **部署**：`Dockerfile` + `docker-compose.yml`；仓库现有 GitHub Actions 在 PR 上运行 `scripts/run-tests.sh`，合并到 `main` 后自动部署（见 `CI-CD.md`）。
+- **评测服务**：`src/judge-service.js` 是 go-judge 的 HTTP 封装：编译/运行受控请求到 go-judge 沙箱，支持 C++17/C++14（g++）和 Python 3，默认比较器，支持 `filename` 文件 IO 与标准 IO，返回 AC / WA / 部分分 / TLE / MLE / RE / CE。
 
-## 明确边界（alpha）
+## 评测服务（go-judge 封装）
 
-- **网页进程不运行用户代码。** 正式评测通过独立的隔离评测服务完成：管理员在“管理台”填写评测服务 URL/令牌，或设置环境变量 `YOHO_JUDGE_URL` / `YOHO_JUDGE_TOKEN`。该服务应封装 HydroJudge / go-judge 等沙箱；Yoho 会把题目 ZIP 的 base64、源代码和语言发送给它，并期望返回 JSON：`{"verdict":"accepted|wrong_answer|partial|time_limit_exceeded|memory_limit_exceeded|runtime_error|compile_error|system_error","score":0-100,"cases":[...],"message":"..."}`。**仓库目前不包含这个评测服务本身**，部署后需另行接入；没有评测服务时比赛提交会保持“等待统一评测”。
+目标 Linux 服务器可以这样安装并启动（需要 root 与 systemd，安装脚本会下载 go-judge v1.14.2）：
+
+```bash
+sudo bash tools/install-judge.sh
+# 启动后：curl http://127.0.0.1:5051/health
+# 在 .env 中设置：YOHO_JUDGE_URL=http://127.0.0.1:5051/evaluate
+```
+
+评测适配器只在本机 `127.0.0.1:5051` 监听，go-judge 只在 `127.0.0.1:5050` 监听；Yoho 的 `YOHO_JUDGE_URL` 指向 `http://127.0.0.1:5051/evaluate`。Yoho 会把题包 base64、源代码和语言发给适配器，适配器在 go-judge 沙箱编译运行。两端都可以在反向代理后暴露；当前适配器默认不要求 Bearer token，生产请勿直接暴露公网端口。
+
+`tools/e2e_remote.mjs` 是用 SSH 隧道进行真实 seen end-to-end 测试的脚本；`tools/make-fixture.mjs` 生成最小文件 IO 题包。
+
+
+- **网页进程不运行用户代码。** 正式评测通过独立的隔离评测服务完成：管理员在“管理台”填写评测服务 URL/令牌，或设置环境变量 `YOHO_JUDGE_URL` / `YOHO_JUDGE_TOKEN`。该服务可由仓库的 `src/judge-service.js` + go-judge 提供，也可由其他 HydroJudge / go-judge 等沙箱；Yoho 会把题目 ZIP 的 base64、源代码和语言发送给它，并期望返回 JSON：`{"verdict":"accepted|wrong_answer|partial|time_limit_exceeded|memory_limit_exceeded|runtime_error|compile_error|system_error","score":0-100,"cases":[...],"message":"..."}`。**仓库目前不包含这个评测服务本身**，部署后需另行接入；没有评测服务时比赛提交会保持“等待统一评测”。
 - AI 任务同样需要管理员配置兼容的模型服务；没有模型时规则训练计划仍可使用，但原创题与 AI 提示不可用。
 - GESP 仅支持代码题的 GESP 风格计分；图形化、客观题、官方评测机环境与官方规则逐年细节尚未完整实现。
 - CSP 收码器的目录约定是 `<根目录>/<考号>/<题目英文名>/<题目英文名>.cpp`（也支持 `.cc`、`.c`）。若服务器需要从考场 U 盘/本地文件夹自动收取，可在考场机运行该 Node 脚本；它不会在服务器时间确认结束前读取/上传源文件。
