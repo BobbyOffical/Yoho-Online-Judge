@@ -485,7 +485,10 @@ export function createApp(options = {}) {
     const meta = decodeJson(row.meta);
     const isCollector = body.collector !== undefined ? body.collector === true : cfg.collector === true;
     if (isCollector && !cfg.collectorToken) cfg.collectorToken = randomToken(24);
-    const problems = Array.isArray(body.problems) ? body.problems : [];
+    const existingRows = contestProblemRows(row.id);
+    const problems = Array.isArray(body.problems)
+      ? body.problems
+      : existingRows.map((p) => ({ id: p.id, points: Number(p.contest_points ?? 100) }));
     const slugs = {};
     for (const p of problems) {
       const pr = problemRow(p.id || p.problem);
@@ -1050,7 +1053,7 @@ export function createApp(options = {}) {
       const c = db.prepare('SELECT * FROM contests WHERE id=?').get(m[1]);
       if (!c) fail(404, '比赛不存在');
       const body = await readJson(req);
-      const updated = configureContest(c, body);
+      const updated = configureContest(c, { ...body, publish: body.publish === true || !!c.published });
       if (body.publish === true && db.prepare('SELECT COUNT(*) AS n FROM problemsets WHERE contest=?').get(c.id).n === 0) {
         db.prepare('UPDATE contests SET published=0 WHERE id=?').run(c.id);
         fail(422, '发布比赛前至少加入一道题');

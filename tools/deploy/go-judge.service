@@ -1,0 +1,16 @@
+[Unit]
+Description=go-judge sandbox daemon for Yoho OJ
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/yoho-oj
+ExecStart=/opt/yoho-judge/bin/go-judge -http-addr 127.0.0.1:5050 -dir /opt/yoho-judge/cache -parallelism 1 -pre-fork 1 -copy-out-limit 67108864
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+LimitNPROC=4096
+Delegate=yes
+
+[Install]
+WantedBy=multi-user.target

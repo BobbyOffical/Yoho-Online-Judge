@@ -1,0 +1,20 @@
+[Unit]
+Description=Yoho judge adapter (go-judge HTTP facade)
+After=network.target go-judge.service
+Wants=go-judge.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/yoho-oj
+EnvironmentFile=-/opt/yoho-oj/.env
+Environment=YOHO_SANDBOX=http://127.0.0.1:5050
+Environment=YOHO_JUDGE_HOST=127.0.0.1
+Environment=YOHO_JUDGE_PORT=5051
+Environment=YOHO_JUDGE_WORK=/var/lib/yoho-judge/work
+ExecStart=/usr/bin/node /opt/yoho-oj/src/judge-service.js
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
