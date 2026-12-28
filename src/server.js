@@ -1927,7 +1927,8 @@ export function createApp(options = {}) {
   return { db, dataDir, handle, runSchedulerOnce, getSettings, judgeContest, importFromZipBuffer };
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+const startedByPm2 = process.env.pm_id !== undefined || process.env.PM2_JSON_PROCESSING === 'true';
+if (startedByPm2 || (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url))) {
   const app = createApp();
   const port = Number(process.env.PORT || 3000);
   const host = process.env.HOST || '0.0.0.0';

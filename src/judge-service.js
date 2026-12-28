@@ -262,7 +262,8 @@ export function createJudgeServer(options = {}) {
   });
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+const startedByPm2 = process.env.pm_id !== undefined || process.env.PM2_JSON_PROCESSING === 'true';
+if (startedByPm2 || (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url))) {
   fs.mkdirSync(WORK_ROOT, { recursive: true });
   const server = createJudgeServer();
   server.listen(PORT, HOST, () => console.log(`Yoho judge service listening on http://${HOST}:${PORT} -> sandbox ${SANDBOX}`));
