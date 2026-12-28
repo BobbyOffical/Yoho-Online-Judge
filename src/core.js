@@ -23,7 +23,8 @@ export function sqlite(file) {
   CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY,name TEXT UNIQUE NOT NULL,role TEXT NOT NULL,pw TEXT NOT NULL,salt TEXT NOT NULL,created INTEGER NOT NULL);
   CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,uid TEXT NOT NULL,csrf TEXT NOT NULL,expires INTEGER NOT NULL, FOREIGN KEY(uid) REFERENCES users(id));
   CREATE TABLE IF NOT EXISTS visits(uid TEXT PRIMARY KEY,seen INTEGER NOT NULL);
-  CREATE TABLE IF NOT EXISTS problems(id TEXT PRIMARY KEY,pid TEXT UNIQUE NOT NULL,title TEXT NOT NULL,statement TEXT NOT NULL,spec TEXT NOT NULL,package_path TEXT,source TEXT,license TEXT,status TEXT NOT NULL,created INTEGER NOT NULL,hfm TEXT);
+  CREATE TABLE IF NOT EXISTS problems(id TEXT PRIMARY KEY,pid TEXT UNIQUE NOT NULL,title TEXT NOT NULL,statement TEXT NOT NULL,spec TEXT NOT NULL,package_path TEXT,source TEXT,license TEXT,status TEXT NOT NULL,created INTEGER NOT NULL,hfm TEXT,owner TEXT);
+  CREATE TABLE IF NOT EXISTS problem_attachments(id TEXT PRIMARY KEY,problem TEXT NOT NULL,name TEXT NOT NULL,size INTEGER NOT NULL,sha256 TEXT NOT NULL,mime TEXT NOT NULL,path TEXT NOT NULL,uploader TEXT,created INTEGER NOT NULL,UNIQUE(problem,name),FOREIGN KEY(problem) REFERENCES problems(id) ON DELETE CASCADE);
   CREATE TABLE IF NOT EXISTS concepts(id TEXT PRIMARY KEY,name TEXT NOT NULL,branch TEXT NOT NULL,level INTEGER NOT NULL,summary TEXT NOT NULL,checker TEXT NOT NULL DEFAULT 'product');
   CREATE TABLE IF NOT EXISTS edges(src TEXT NOT NULL,dst TEXT NOT NULL,PRIMARY KEY(src,dst));
   CREATE TABLE IF NOT EXISTS links(problem TEXT NOT NULL,concept TEXT NOT NULL,PRIMARY KEY(problem,concept));
@@ -40,6 +41,10 @@ export function sqlite(file) {
   CREATE TABLE IF NOT EXISTS audits(id INTEGER PRIMARY KEY AUTOINCREMENT,uid TEXT,action TEXT NOT NULL,payload TEXT,created INTEGER NOT NULL);
   CREATE TABLE IF NOT EXISTS knowledge(id TEXT PRIMARY KEY,name TEXT UNIQUE NOT NULL,content TEXT NOT NULL,source TEXT,license TEXT,created INTEGER NOT NULL);
   `);
+  // Existing alpha databases were created before problem ownership existed.
+  try { db.exec('ALTER TABLE problems ADD COLUMN owner TEXT'); } catch (e) {
+    if (!/duplicate column|already exists/i.test(String(e.message))) throw e;
+  }
   return db;
 }
 export function seed(db) {

@@ -163,7 +163,8 @@ async function renderHome() {
     card(el('p', { class: 'mini-title' }, '即将开始'), el('div', { class: 'big' }, String(d.upcoming.length)), el('p', { class: 'small' }, d.upcoming[0]?.title || '暂无已发布比赛')),
     card(el('p', { class: 'mini-title' }, '能力开关'), el('div', { class: 'actions' },
       pill(d.features.ai ? 'AI 已配置' : 'AI 未配置', d.features.ai ? 'ready' : 'warn'),
-      pill(d.features.judge ? '评测已配置' : '评测未配置', d.features.judge ? 'ready' : 'warn'))),
+      pill(d.features.judge ? '评测已配置' : '评测未配置', d.features.judge ? 'ready' : 'warn'),
+      pill(d.features.hydro ? 'Hydro 已配置' : 'Hydro 未配置', d.features.hydro ? 'ready' : 'warn'))),
   );
   box.appendChild(stats);
 
@@ -302,12 +303,16 @@ async function renderProblems() {
   const rows = await api('/api/problems');
   const box = el('section');
   const actions = el('div', { class: 'actions' });
-  if (state.user.role === 'admin') actions.appendChild(button('导入 Hydro ZIP', importDialog));
+  actions.appendChild(button('＋ 创建题目', problemDialog));
+  if (state.user.role === 'admin') {
+    actions.appendChild(button('导入 Hydro ZIP', importDialog));
+    actions.appendChild(button('抓取洛谷题面', luoguDialog));
+  }
   box.appendChild(el('div', { class: 'intro' },
     el('div', {}, el('p', { class: 'eyebrow' }, 'PROBLEM SET'), el('h1', {}, '用有来源的题练扎实'),
-      el('p', {}, 'Hydro 标准题包会解析为草稿；检查题面、文件 IO 和测试数据后再发布。')),
+      el('p', {}, '用户可以创建题目并上传附件；管理员导入 Hydro 本地/远程题包或授权抓取洛谷题面。')),
     actions));
-  if (!rows.length) box.appendChild(softCard(el('h2', {}, '题库还是空的'), el('p', {}, '管理员可以导入一份有授权的 Hydro 题包。普通用户等待发布即可。')));
+  if (!rows.length) box.appendChild(softCard(el('h2', {}, '题库还是空的'), el('p', {}, '点击“创建题目”写下第一道题；管理员也可以导入有授权的 Hydro 题包。')));
   const grid = el('div', { class: 'stack' });
   for (const p of rows) {
     const head = el('div', { class: 'item-head' },
@@ -315,11 +320,12 @@ async function renderProblems() {
       el('div', { class: 'actions' },
         pill(p.status === 'published' ? '已发布' : '草稿', p.status === 'published' ? 'ready' : 'warn'),
         p.aiDraft ? pill('AI 草稿', 'warn') : null,
-        p.needsJudge ? pill('缺测试数据', 'error') : null));
+        p.type === 'remote_judge' ? pill('Hydro 远程评测', 'warn') : null,
+        p.needsJudge && p.type !== 'remote_judge' ? pill('缺测试数据', 'error') : null));
     const meta = el('div', { class: 'actions', style: 'margin-top:10px' },
       pill(p.fileIo ? `文件 IO：${p.fileIo}.in / ${p.fileIo}.out` : '标准 IO'),
       pill(`${p.timeMs} ms / ${p.memoryMb} MiB`),
-      pill(`${p.casesCount} 个测试点`),
+      pill(p.type === 'remote_judge' ? (p.remote?.target || '远程目标未设置') : `${p.casesCount} 个测试点`),
       ...p.concepts.map((c) => pill(c.name)));
     grid.appendChild(card(head, meta));
   }
@@ -346,11 +352,110 @@ function importDialog() {
       if (f.size > 64 * 1024 * 1024) throw new Error('题包不能超过 64 MiB');
       const archiveBase64 = await base64FromFile(f);
       const p = await api('/api/problems/import', { method: 'POST', body: { archiveBase64, source: source.value, license: license.value } });
-      closeModal(); toast(`已导入草稿：${p.pid} ${p.title}`); location.hash = '#/problem/' + p.id; route();
+      closeModal();
+      if (Array.isArray(p.problems)) {
+        toast(`已导入 ${p.imported} 道题，跳过 ${p.skipped || 0} 道`);
+        location.hash = '#/problems'; route();
+      } else {
+        toast(`已导入草稿：${p.pid} ${p.title}`); location.hash = '#/problem/' + p.id; route();
+      }
     } catch (e) { handleError(e); }
   });
-  openModal('导入 Hydro 题包', el('div', {}, notice('导入只接受 standard ZIP（含 problem.yaml、problem_*.md、testdata/config.yaml 及数据）。'),
+  openModal('导入 Hydro 题包', el('div', {}, notice('支持 Hydro 题包合集（例如 ybtbas.zip，内含多道题）、普通程序题与 remote_judge 题。题包会保存为草稿；远程题需要在管理台配置 Hydro 后才能发布评测。'),
     field('题包文件', file), field('来源', source), field('许可证/授权', license), submit));
+}
+
+function problemDialog() {
+  const title = input({ placeholder: '例如：小 Y 的区间和' });
+  const statement = textarea({ rows: 10, placeholder: '支持 Markdown/文本题面：描述、输入格式、输出格式、数据范围与样例。' });
+  const timeMs = input({ type: 'number', value: 1000, min: 100, max: 60000 });
+  const memoryMb = input({ type: 'number', value: 256, min: 16, max: 1024 });
+  const filename = input({ placeholder: '留空为标准 IO；文件 IO 示例：sum' });
+  const casesBox = el('div', { class: 'stack' });
+  const caseRows = [];
+  const addCase = () => {
+    const inputArea = textarea({ rows: 3, placeholder: '测试输入（可以为空输入的题目写空文本）' });
+    const outputArea = textarea({ rows: 3, placeholder: '测试输出' });
+    const row = el('div', { class: 'card soft' },
+      el('p', { class: 'mini-title' }, `测试点 ${caseRows.length + 1}`),
+      field('输入', inputArea), field('输出', outputArea),
+      button('删除测试点', () => { caseRows.splice(caseRows.indexOf(row), 1); row.remove(); }, 'btn ghost mini'));
+    row._fields = { inputArea, outputArea };
+    caseRows.push(row);
+    casesBox.appendChild(row);
+  };
+  addCase();
+  const submit = button('保存为题目草稿', async () => {
+    try {
+      const cases = caseRows.map((row) => ({ input: row._fields.inputArea.value, output: row._fields.outputArea.value }))
+        .filter((c) => c.input !== '' || c.output !== '');
+      if (!title.value.trim()) throw new Error('请填写题目名称');
+      if (!statement.value.trim()) throw new Error('请填写题面');
+      const p = await api('/api/problems', { method: 'POST', body: {
+        title: title.value.trim(), statement: statement.value.trim(),
+        timeMs: Number(timeMs.value), memoryMb: Number(memoryMb.value),
+        filename: filename.value.trim(), cases,
+      } });
+      closeModal(); toast(`题目草稿已创建：${p.pid}；发布需管理员审核`); location.hash = '#/problem/' + p.id; route();
+    } catch (e) { handleError(e); }
+  });
+  openModal('创建题目', el('div', {},
+    notice('题目先保存为草稿，由管理员审核并发布后，其他用户才能在题库或比赛中看到。至少填写一个测试点后才可发布；留空可以先保存为草稿。'),
+    field('题目名称', title), field('题面', statement),
+    el('div', { class: 'form-row' }, field('时间限制（ms）', timeMs), field('内存限制（MiB）', memoryMb), field('文件 IO 前缀', filename)),
+    el('p', { class: 'mini-title' }, '测试点'), casesBox,
+    button('＋ 添加测试点', addCase, 'btn ghost mini'), submit));
+}
+
+function luoguDialog() {
+  const uid = input({ placeholder: '例如 P1001；多个题号用空格或逗号分隔' });
+  const license = input({ placeholder: '授权/许可说明，例如：已获授权自用 / 个人学习引用' });
+  const authorized = input({ type: 'checkbox' });
+  const submit = button('抓取并保存为草稿', async () => {
+    try {
+      if (!authorized.checked) throw new Error('请先确认题面使用授权');
+      if (!license.value.trim()) throw new Error('请填写授权/许可说明');
+      const r = await api('/api/admin/luogu/import', { method: 'POST', body: {
+        uids: uid.value.trim(), license: license.value.trim(), authorized: authorized.checked,
+      } });
+      closeModal();
+      toast(`已将 ${r.imported} 道洛谷题保存为草稿${r.skipped ? `（跳过 ${r.skipped} 道）` : ''}；仍需配置 Hydro 远程评测后发布`);
+      location.hash = '#/problems'; route();
+    } catch (e) { handleError(e); }
+  });
+  openModal('从洛谷抓取题面（管理员）', el('div', {},
+    notice('只读取公开题面，按题号逐个低速请求，不登录、不保存 Cookie、不绕过验证码/403/429。洛谷题面并非自动开放许可，请只为已获授权或允许个人学习引用的题目录入；题面会保存为 remote_judge 草稿，需配置 Hydro 后才能评测。', 'warn'),
+    field('洛谷题号', uid), field('授权/许可说明', license),
+    el('label', { class: 'field inline' }, authorized, '我已获得该题面的使用授权，或仅在允许的个人学习范围内引用'),
+    submit));
+}
+
+function testdataDialog(p) {
+  const casesBox = el('div', { class: 'stack' });
+  const caseRows = [];
+  const addCase = () => {
+    const inputArea = textarea({ rows: 3, placeholder: '测试输入' });
+    const outputArea = textarea({ rows: 3, placeholder: '测试输出' });
+    const row = el('div', { class: 'card soft' },
+      el('p', { class: 'mini-title' }, `测试点 ${caseRows.length + 1}`),
+      field('输入', inputArea), field('输出', outputArea),
+      button('删除测试点', () => { caseRows.splice(caseRows.indexOf(row), 1); row.remove(); }, 'btn ghost mini'));
+    row._fields = { inputArea, outputArea };
+    caseRows.push(row);
+    casesBox.appendChild(row);
+  };
+  addCase();
+  const submit = button('替换全部测试点', async () => {
+    try {
+      const cases = caseRows.map((row) => ({ input: row._fields.inputArea.value, output: row._fields.outputArea.value }));
+      if (!cases.length) throw new Error('至少需要一个测试点');
+      const updated = await api(`/api/problems/${p.id}/testdata`, { method: 'POST', body: { cases } });
+      closeModal(); toast(`测试点已更新（${updated.casesCount} 个）`); route();
+    } catch (e) { handleError(e); }
+  });
+  openModal('更新测试点', el('div', {},
+    notice('这会替换该题原有全部本地测试点；题目当前标题、题面、时间/内存限制和文件 IO 前缀保持不变。'),
+    casesBox, button('＋ 添加测试点', addCase, 'btn ghost mini'), submit));
 }
 
 async function renderProblem(id) {
@@ -358,6 +463,7 @@ async function renderProblem(id) {
   if (state.user.role === 'admin' && !state.graph) {
     try { state.graph = await api('/api/graph'); } catch {}
   }
+  const canManage = state.user.role === 'admin' || p.owner === state.user.id;
   const box = el('section');
   box.appendChild(el('div', { class: 'intro' }, el('div', {},
     el('p', { class: 'eyebrow' }, `${p.type} · ${p.status === 'published' ? '已发布' : '草稿'}`),
@@ -365,15 +471,47 @@ async function renderProblem(id) {
     el('p', {}, `${p.source || '自建题'} · 许可：${p.license || '未填写'}`))));
   const grid = el('div', { class: 'split' });
   const main = card(el('p', { class: 'mini-title' }, '题面'), el('pre', { class: 'md' }, p.statement || '（暂无题面）'));
-  if (p.needsJudge) main.appendChild(notice(p.aiDraft ? '这是 AI 原创题草稿：尚未生成测试数据、标程和标准答案，不能直接比赛。' : '该题尚未绑定可评测测试数据。', 'warn'));
+  if (p.type === 'remote_judge') {
+    main.appendChild(notice(`Hydro 远程评测：${p.remote?.subType || '?'} / ${p.remote?.target || '?'}。提交会发送到管理员配置的 Hydro 站点，由远端沙箱评测；本地不会运行这份代码。`));
+  } else if (p.needsJudge) {
+    main.appendChild(notice(p.aiDraft ? '这是 AI 原创题草稿：尚未生成测试数据、标程和标准答案，不能直接比赛。' : '该题尚未绑定可评测测试数据。', 'warn'));
+  }
   if (p.samples?.length) {
     main.appendChild(el('h3', {}, '样例（AI 草稿或手动声明，未经独立验证）'));
     for (const [i, s] of p.samples.entries()) main.appendChild(el('pre', { class: 'md' }, `样例 ${i + 1} 输入\n${s.input}\n\n样例 ${i + 1} 输出\n${s.output}`));
   }
+  const attachments = card(el('h3', {}, '题目附件'));
+  if (!p.attachments?.length) attachments.appendChild(el('p', { class: 'small muted' }, '暂无附件。'));
+  for (const a of p.attachments || []) {
+    const row = el('div', { class: 'list-item item-ledger' },
+      el('div', {}, el('a', { href: a.download, class: 'text-link' }, a.name),
+        el('p', { class: 'small muted' }, `${a.mime} · ${a.size} 字节`)));
+    if (canManage) row.appendChild(button('删除', async () => {
+      try { await api(`/api/problems/${p.id}/attachments/${a.id}`, { method: 'DELETE' }); toast('附件已删除'); route(); } catch (e) { handleError(e); }
+    }, 'btn ghost mini'));
+    attachments.appendChild(row);
+  }
+  if (canManage) {
+    const file = input({ type: 'file' });
+    attachments.append(field('选择文件（单个不超过 8 MiB，题目最多 20 个附件）', file),
+      button('上传附件', async () => {
+        try {
+          const f = file.files[0];
+          if (!f) throw new Error('请选择文件');
+          if (f.size > 8 * 1024 * 1024) throw new Error('单个附件不能超过 8 MiB');
+          const contentBase64 = await base64FromFile(f);
+          await api(`/api/problems/${p.id}/attachments`, { method: 'POST', body: { name: f.name, contentBase64 } });
+          toast('附件已上传'); route();
+        } catch (e) { handleError(e); }
+      }, 'btn ghost mini'));
+  }
+  main.appendChild(attachments);
   const side = el('div', { class: 'stack' });
   const meta = softCard(el('h3', {}, '评测信息'),
-    el('p', {}, p.fileIo ? `文件 IO：${p.fileIo}.in / ${p.fileIo}.out` : '标准 IO'),
-    el('p', { class: 'small muted' }, `${p.timeMs} ms / ${p.memoryMb} MiB · ${p.casesCount} 个测试点`),
+    p.type === 'remote_judge'
+      ? el('p', {}, `远程目标：${p.remote?.subType || '?'} / ${p.remote?.target || '?'}`)
+      : el('p', {}, p.fileIo ? `文件 IO：${p.fileIo}.in / ${p.fileIo}.out` : '标准 IO'),
+    el('p', { class: 'small muted' }, `${p.timeMs} ms / ${p.memoryMb} MiB · ${p.type === 'remote_judge' ? '远程评测' : p.casesCount + ' 个测试点'}`),
     ...p.subtasks.map((s) => el('p', { class: 'small' }, `子任务 ${s.points} 分 · ${s.type} · ${s.cases} 点 · ${s.timeMs} ms / ${s.memoryMb} MiB`)));
   side.appendChild(meta);
   if (state.user.role === 'admin') {
@@ -382,6 +520,7 @@ async function renderProblem(id) {
       try { await api(`/api/problems/${p.id}/publish`, { method: 'POST', body: {} }); toast('题目已发布'); route(); } catch (e) { handleError(e); }
     }));
     else admin.appendChild(pill('已发布', 'ready'));
+    if (p.type !== 'remote_judge') admin.appendChild(button('更新测试点', () => testdataDialog(p), 'btn ghost mini'));
     if (p.spec?.solution) admin.appendChild(el('p', { class: 'small muted' }, '标程思路：' + p.spec.solution));
     const conceptSel = select([['', '（不关联知识点）'], ...state.graph?.nodes?.map((n) => [n.id, n.name]) || []], p.concepts[0]?.id || '');
     admin.appendChild(field('关联知识点', conceptSel));
@@ -390,8 +529,26 @@ async function renderProblem(id) {
       try { await api(`/api/problems/${p.id}/concept`, { method: 'POST', body: { conceptId: conceptSel.value } }); toast('已更新知识点'); route(); } catch (e) { handleError(e); }
     }, 'btn ghost mini'));
     admin.appendChild(button('让 AI 给提示', () => explainDialog(p.id), 'btn ghost mini'));
+    if (p.type === 'remote_judge') {
+      const target = String(p.remote?.target || '');
+      const parts = target.split('/');
+      const domainInput = input({ value: p.remoteDomain || '', placeholder: '留空使用管理台配置的默认域（默认 system）' });
+      const pidInput = input({ value: p.remotePid || (parts.length > 1 ? parts.slice(1).join('/') : target), placeholder: 'Hydro 题目 UID，例如 P1' });
+      admin.appendChild(el('p', { class: 'mini-title' }, 'Hydro 远程题目映射'));
+      admin.appendChild(el('p', { class: 'small muted' }, `题包 target：${target}。默认取 target 的题号作为 Hydro 题目 UID，并提交到管理台配置的域；如果你的 Hydro 导入到了别的域或改了题号，可在这里覆盖。`));
+      admin.appendChild(field('Hydro 域 ID', domainInput));
+      admin.appendChild(field('Hydro 题目 UID', pidInput));
+      admin.appendChild(button('保存远程映射', async () => {
+        try {
+          await api(`/api/problems/${p.id}/remote`, { method: 'POST', body: { remoteDomain: domainInput.value.trim(), remotePid: pidInput.value.trim() } });
+          toast('远程映射已保存'); route();
+        } catch (e) { handleError(e); }
+      }, 'btn ghost mini'));
+    }
     side.appendChild(admin);
   } else {
+    if (p.status !== 'published') side.appendChild(notice('这是你的题目草稿，管理员发布后其他用户才能看到。', 'warn'));
+    if (canManage && p.type !== 'remote_judge') side.appendChild(button('更新测试点', () => testdataDialog(p), 'btn ghost mini'));
     side.appendChild(button('让 AI 给提示', () => explainDialog(p.id), 'btn ghost'));
   }
   side.appendChild(button('返回题库', () => { location.hash = '#/problems'; }, 'btn ghost'));
@@ -436,6 +593,7 @@ async function renderContests() {
       el('div', { class: 'actions' },
         pill(c.format.toUpperCase()), pill(c.status === 'running' ? '进行中' : c.status === 'planned' ? '未开始' : '已结束', c.status === 'running' ? 'ready' : ''),
         c.auto ? pill('自动排赛草稿') : null, c.collector ? pill('CSP 文件收卷') : null,
+        c.problemVisibility === 'after_end' ? pill('结束前隐藏题', 'warn') : c.problemVisibility === 'contestants' ? pill('仅参赛者', 'warn') : null,
         c.published ? pill('已发布', 'ready') : pill('草稿', 'warn')))));
   }
   box.appendChild(list);
@@ -448,19 +606,24 @@ function toLocalInput(ts) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-function contestDialog(existing = null, existingProblems = []) {
+function contestDialog(existing = null) {
   const title = input({ value: existing?.title || 'Yoho 练习赛' });
   const format = select([['icpc', 'ICPC'], ['ioi', 'IOI'], ['csp', 'CSP（文件 IO 收卷）'], ['gesp', 'GESP']], existing?.format || 'icpc');
   const start = input({ type: 'datetime-local', value: toLocalInput(existing?.start || Date.now() + 5 * 60000) });
   const duration = input({ type: 'number', value: Math.max(5, Math.round(((existing?.end || Date.now() + 65 * 60000) - (existing?.start || Date.now() + 5 * 60000)) / 60000)) });
   const freezeMin = input({ type: 'number', placeholder: '留空表示不封榜', value: existing?.freeze != null ? Math.round((existing.end - existing.freeze) / 60000) : '' });
-  const problems = state.problemList || [];
-  const problemChecks = problems.filter((p) => p.status === 'published').map((p) => ({ p, checked: existingProblems.includes(p.id) }));
-  const checkBoxes = problemChecks.map(({ p, checked }) => { const cb = input({ type: 'checkbox', checked }); return { p, cb }; });
+  const initialUids = existing ? (existing.problems || []).map((p) => p.pid || p.id).join(' ') : '';
+  const problemUid = input({ id: 'contestProblemUids', list: 'problemUidOptions', value: initialUids, placeholder: '输入题目 UID，例如 P1001 P1002（空格/逗号/换行分隔）' });
+  const datalist = el('datalist', { id: 'problemUidOptions' },
+    ...(state.problemList || []).filter((p) => p.status === 'published').map((p) => el('option', { value: p.pid }, `${p.pid} · ${p.title}`)));
+  const visibility = select([
+    ['public', '公开：未开始时只隐藏题面，题库可见'],
+    ['contestants', '比赛结束前仅管理员和本场参赛者可见'],
+    ['after_end', '比赛结束前所有人不可见（管理员可预览）'],
+  ], existing?.problemVisibility || 'public');
+  const initialPoints = new Map((existing?.problems || []).map((p) => [p.pid || p.id, p.points ?? 100]));
   const publish = input({ type: 'checkbox', checked: existing ? !!existing.published : true });
   const collector = input({ type: 'checkbox', checked: existing ? !!existing.collector : true });
-  const problemList = el('div', { class: 'stack' });
-  for (const { p, cb } of checkBoxes) problemList.appendChild(el('label', { class: 'field inline' }, cb, `${p.pid} · ${p.title}${p.fileIo ? '（' + p.fileIo + '）' : ''}`));
   const submit = button(existing ? '保存比赛配置' : '创建比赛', async () => {
     try {
       const startMs = new Date(start.value).getTime();
@@ -468,11 +631,14 @@ function contestDialog(existing = null, existingProblems = []) {
       if (!Number.isFinite(startMs) || !(mins > 0)) throw new Error('时间或时长无效');
       const endMs = startMs + mins * 60000;
       const freeze = freezeMin.value === '' ? null : endMs - Number(freezeMin.value) * 60000;
+      const uids = problemUid.value.split(/[\s,，;；]+/).filter(Boolean);
+      if (!uids.length) throw new Error('请输入至少一个题目 UID');
       const body = {
         title: title.value.trim(), format: format.value, start: startMs, end: endMs, freeze,
         publish: publish.checked,
         collector: format.value === 'csp' ? collector.checked : false,
-        problems: checkBoxes.filter((x) => x.cb.checked).map((x) => ({ id: x.p.id, points: 100 })),
+        problemUids: uids.map((uid) => ({ uid, points: initialPoints.get(uid) ?? 100 })),
+        problemVisibility: visibility.value,
       };
       let result;
       if (existing) result = await api(`/api/contests/${existing.id}/configure`, { method: 'POST', body });
@@ -486,7 +652,10 @@ function contestDialog(existing = null, existingProblems = []) {
     el('div', { class: 'form-row' }, field('时长（分钟）', duration), field('封榜距结束（分钟）', freezeMin)),
     el('label', { class: 'field inline' }, publish, '发布并允许提交'),
     el('label', { class: 'field inline' }, collector, 'CSP：使用本地文件夹收卷（赛前把题目配置为文件 IO）'),
-    el('p', { class: 'mini-title' }, '题目（仅已发布题目）'), problemList,
+    field('题目 UID（必填，已发布题目；可输入题号或内部 UID）', problemUid), datalist,
+    el('p', { class: 'small muted' }, '下面列出可用于提示的已发布题目；你仍需要输入 UID，系统会校验题目存在且已发布。'),
+    field('题目可见性', visibility),
+    el('p', { class: 'small muted' }, '“比赛结束前不可见”会隐藏题面、标题、附件和提交入口；管理员始终可以预览。'),
     submit));
 }
 
@@ -499,6 +668,7 @@ async function renderContest(id) {
     el('div', { class: 'timer', id: 'contestClock' }, '')));
   if (c.collector && c.status === 'ended') box.appendChild(notice('本场为 CSP 本地收卷赛：比赛结束后，选手使用收码器把本机文件夹上传，管理员再统一评测。'));
   if (!c.published) box.appendChild(notice('当前是未发布草稿，只有管理员可以预览。配置好题目并勾选发布后选手才能看到和提交。', 'warn'));
+  if (c.problemsHidden) box.appendChild(notice(c.problemVisibility === 'after_end' ? '本场比赛的题目在比赛结束前不可见。' : '本场比赛的题目目前仅管理员和参赛者可见。', 'warn'));
   box.appendChild(notice(c.rules));
 
   const updateClock = () => {
@@ -515,7 +685,7 @@ async function renderContest(id) {
   if (state.user.role === 'admin') {
     const admin = card(el('h2', {}, '管理员操作'));
     const actions = el('div', { class: 'actions' });
-    actions.appendChild(button('配置题目 / 发布 / 时间', () => contestDialog(c, c.problems.filter((p) => p.casesCount > 0).map((p) => p.id)), 'btn ghost mini'));
+    actions.appendChild(button('配置题目 / 发布 / 时间', () => contestDialog(c), 'btn ghost mini'));
     if (c.status === 'ended') actions.appendChild(button('统一评测所有待评测提交', async () => {
       try { await api(`/api/contests/${c.id}/judge`, { method: 'POST', body: {} }); toast('评测完成或已记录错误'); route(); } catch (e) { handleError(e); }
     }, 'btn mini'));
@@ -538,11 +708,17 @@ async function renderContest(id) {
       el('div', { class: 'actions' }, pill(p.points + ' 分'), pill(p.fileIo ? `文件 IO ${p.fileIo}.in / .out` : '标准 IO'))));
     if (p.hidden) pc.appendChild(el('p', { class: 'small muted' }, '比赛开始后可见题面。'));
     else if (p.statement) pc.appendChild(el('pre', { class: 'md' }, p.statement));
+    if (!p.hidden && p.attachments?.length) {
+      const al = el('div', { class: 'actions' });
+      al.appendChild(el('span', { class: 'small muted' }, '题目附件：'));
+      for (const a of p.attachments) al.appendChild(el('a', { href: a.download, class: 'text-link' }, a.name));
+      pc.appendChild(al);
+    }
     box.appendChild(pc);
   }
 
   // submit form
-  if (c.status === 'running' && c.published && c.problems.length) {
+  if (c.status === 'running' && c.published && c.problems.length && !c.problemsHidden) {
     const problemSel = select(c.problems.map((p) => [p.id, `${p.pid} · ${p.title}`]), c.problems[0].id);
     const lang = select([['c++17', 'C++17'], ['c++14', 'C++14'], ['python3', 'Python 3']], 'c++17');
     const mode = select([['points', 'points（测试点分数）'], ['full', 'full（仅整题 AC）']], 'full');
@@ -703,7 +879,33 @@ async function renderAdmin() {
     button('保存评测服务配置', async () => {
       try { await api('/api/admin/judge', { method: 'POST', body: { url: judgeUrl.value.trim(), token: judgeToken.value } }); toast('评测服务配置已保存'); route(); } catch (e) { handleError(e); }
     }));
-  settings.append(aiCard, judgeCard);
+  const hcfg = d.settings.hydro;
+  const hydroUrl = input({ placeholder: 'https://hydro.example.com', value: hcfg.url });
+  const hydroDomain = input({ placeholder: 'system', value: hcfg.domain });
+  const hydroUser = input({ placeholder: '有提交权限的机器人账号', value: hcfg.username });
+  const hydroPass = input({ type: 'password', placeholder: hcfg.hasPassword ? '已设置，留空保持不变' : '账号密码（不推荐与个人账号共用）' });
+  const hydroCookie = textarea({ rows: 3, placeholder: hcfg.hasCookie ? '已设置 Cookie，留空保持不变' : '可选：登录后的 Cookie（有验证码/2FA 时优先用新 Cookie）' });
+  const hydroCard = card(el('h2', {}, 'Hydro 远程评测（含 ybtbas 远程题包）'),
+    el('p', { class: 'small muted' }, d.envLocked.hydro ? '当前由环境变量提供，界面修改不会覆盖环境变量。' : 'Yoho 会使用这个 Hydro 站点提交代码并轮询记录；建议使用专门的机器人账号和最小权限。密码/Cookie 只保存在服务器，不会回显。'),
+    field('Hydro 站点地址', hydroUrl), field('域 ID（默认 system）', hydroDomain),
+    field('机器人用户名', hydroUser), field('机器人密码', hydroPass), field('登录 Cookie（可选）', hydroCookie),
+    el('div', { class: 'actions' },
+      button('保存 Hydro 配置', async () => {
+        try {
+          await api('/api/admin/hydro', { method: 'POST', body: {
+            url: hydroUrl.value.trim(), domain: hydroDomain.value.trim(), username: hydroUser.value.trim(),
+            password: hydroPass.value, cookie: hydroCookie.value.trim(),
+          } });
+          toast('Hydro 配置已保存'); route();
+        } catch (e) { handleError(e); }
+      }),
+      button('清除密码', async () => {
+        try { await api('/api/admin/hydro', { method: 'POST', body: { clearPassword: true } }); toast('Hydro 密码已清除'); route(); } catch (e) { handleError(e); }
+      }, 'btn ghost mini'),
+      button('清除 Cookie', async () => {
+        try { await api('/api/admin/hydro', { method: 'POST', body: { clearCookie: true } }); toast('Hydro Cookie 已清除'); route(); } catch (e) { handleError(e); }
+      }, 'btn ghost mini')));
+  settings.append(aiCard, judgeCard, hydroCard);
   box.appendChild(settings);
 
   const ag = d.settings.agent;
