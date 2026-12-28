@@ -339,6 +339,7 @@ export function createApp(options = {}) {
       date: meta.date || null,
       collector: cfg.collector === true,
       problemVisibility: cfg.problemVisibility || 'public',
+      maxAttempts: cfg.maxAttempts ?? null,
     };
   }
 
@@ -737,6 +738,11 @@ export function createApp(options = {}) {
     validateFormat(contest.format);
     const problemVisibility = contest.problemVisibility || 'public';
     if (!['public', 'contestants', 'after_end'].includes(problemVisibility)) fail(422, '题目可见性策略无效');
+    let maxAttempts = null;
+    if (contest.maxAttempts != null && contest.maxAttempts !== '') {
+      maxAttempts = Number(contest.maxAttempts);
+      if (!Number.isInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 1000) fail(422, '每题最大提交次数需为 1–1000 的整数');
+    }
     const id = uid('contest');
     const cfg = {
       collector: contest.collector === true || (contest.collector !== false && contest.format === 'csp'),
@@ -744,6 +750,7 @@ export function createApp(options = {}) {
       maxSize: 1024 * 1024,
       slugs: {},
       problemVisibility,
+      maxAttempts,
     };
     if (cfg.collector) cfg.collectorToken = randomToken(24);
     const meta = { auto: contest.auto === true, goalId: contest.goalId || null, date: contest.date || null };
@@ -807,6 +814,14 @@ export function createApp(options = {}) {
     if (body.problemVisibility !== undefined) {
       if (!['public', 'contestants', 'after_end'].includes(body.problemVisibility)) fail(422, '题目可见性策略无效');
       cfg.problemVisibility = body.problemVisibility;
+    }
+    if (body.maxAttempts !== undefined) {
+      if (body.maxAttempts === null || body.maxAttempts === '') cfg.maxAttempts = null;
+      else {
+        const value = Number(body.maxAttempts);
+        if (!Number.isInteger(value) || value < 1 || value > 1000) fail(422, '每题最大提交次数需为 1–1000 的整数');
+        cfg.maxAttempts = value;
+      }
     }
     tx(db, () => {
       db.prepare('DELETE FROM problemsets WHERE contest=?').run(row.id);
@@ -1685,6 +1700,7 @@ export function createApp(options = {}) {
         publish: body.publish === true,
         collector: body.format === 'csp' ? body.collector !== false : false,
         problemVisibility: body.problemVisibility,
+        maxAttempts: body.maxAttempts,
         problems, examNo: body.examNo || 'SELF',
         entries: [{ examNo: body.examNo || 'SELF', uid: user.id }],
       }, user.id);
@@ -1731,6 +1747,11 @@ export function createApp(options = {}) {
       const body = await readJson(req);
       const problem = problemRow(body.problemId);
       if (!problem || !db.prepare('SELECT 1 FROM problemsets WHERE contest=? AND problem=?').get(c.id, problem.id)) fail(422, '题目不在本场比赛中');
+      const maxAttempts = decodeJson(c.config).maxAttempts;
+      if (maxAttempts) {
+        const used = db.prepare('SELECT COUNT(*) AS n FROM submissions WHERE contest=? AND uid=? AND problem=?').get(c.id, user.id, problem.id).n;
+        if (used >= maxAttempts) fail(429, `该题最多提交 ${maxAttempts} 次，次数已用完`);
+      }
       const problemSpec = decodeJson(problem.spec);
       if (problemSpec.type === 'objective') {
         const answer = String(body.answer ?? '').trim().toUpperCase();
@@ -1762,6 +1783,7 @@ export function createApp(options = {}) {
       if (nowFn() < c.end) fail(409, '比赛结束后才能统一评测');
       await judgeContest(c);
       const counts = db.prepare('SELECT status, COUNT(*) AS n FROM submissions WHERE contest=? GROUP BY status').all(c.id);
+      audit(db, user.id, 'contest.judge', { contestId: c.id, counts });
       return { ok: true, counts };
     }
     m = /^\/api\/contests\/([^/]+)\/entries$/.exec(pathname);

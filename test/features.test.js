@@ -559,15 +559,19 @@ test('GESP 客观题：创建、发布、练习判分与比赛作答', async () 
     assert.equal(r.data.length, 2);
     r = await admin.call('/api/contests', { method: 'POST', body: {
       title: 'GESP 客观题模拟', format: 'gesp', start: clock.now - 60000, end: clock.now + 3600000,
-      publish: true, problemUids: [p.pid],
+      publish: true, problemUids: [p.pid], maxAttempts: 1,
     } });
     assert.equal(r.status, 200, JSON.stringify(r.data));
     const contest = r.data;
+    assert.equal(contest.maxAttempts, 1);
     r = await student.call(`/api/contests/${contest.id}/submit`, { method: 'POST', body: { problemId: p.id, answer: 'A' } });
     assert.equal(r.status, 200, JSON.stringify(r.data));
     assert.equal(r.data.status, 'done');
     assert.equal(r.data.verdict, 'accepted');
     assert.equal(r.data.score, 100);
+    r = await student.call(`/api/contests/${contest.id}/submit`, { method: 'POST', body: { problemId: p.id, answer: 'A' } });
+    assert.equal(r.status, 429);
+    assert.match(r.data.error, /最多提交 1 次/);
     r = await student.call('/api/contests/' + contest.id);
     assert.equal(r.data.submissions[0].status, 'done');
     assert.equal(r.data.submissions[0].verdict, 'accepted');
