@@ -1,0 +1,8 @@
+[Unit]
+Description=Backup Yoho OJ data and Hydro database
+After=network.target
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/bin/python3 /opt/yoho-oj/tools/backup-data.py

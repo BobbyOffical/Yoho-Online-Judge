@@ -116,3 +116,14 @@ pm2 save
 ```
 
 脚本只停止这三个 Yoho 进程，不会动 Hydro 或 MongoDB；随后由 PM2 启动并注册 systemd 开机恢复。`pm2 restart all --update-env` 会同时重启 Hydro、Yoho Web、judge-service 和 go-judge，因此 GitHub Actions 自动部署会加载新代码。Hydro OJ（`hydrooj-yoho`）单独由 PM2 管理；服务器部署后应确认 `http://127.0.0.1:3000/api/public/health`、`http://127.0.0.1:5051/health` 和 `http://127.0.0.1:8888/`。
+
+### 备份与恢复
+
+安装每日 03:30（北京时间，systemd `Persistent=true`）备份定时器：
+
+```bash
+sudo bash /opt/yoho-oj/tools/install-backup.sh
+systemctl list-timers yoho-backup.timer
+```
+
+`tools/backup-data.py` 使用 SQLite backup API 生成一致快照，并把 `packages/`、`attachments/`、`csp/`、`drafts/` 一起打包为 `/opt/yoho-backups/yoho-YYYYMMDD-HHMMSS.tar.gz`（保留最近 14 份；若服务器有 `mongodump`，同时备份 `hydro_yoho` MongoDB 数据库）。恢复时先停止 `pm2 stop yoho-web`，将归档内 `yoho.sqlite` 及数据目录恢复到 `YOHO_DATA`，再 `pm2 start yoho-web`；恢复前请先另存当前数据。
