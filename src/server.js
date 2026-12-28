@@ -11,12 +11,15 @@ import {
   audit, dateAt, decodeJson, fail,
 } from './core.js';
 import { unpack, archiveLimits } from './archive.js';
-import { readPackage } from './package.js';
+import { readPackage, findPackageRoots } from './package.js';
 import { buildGraph, weakConcepts, diagnosis } from './knowledge.js';
 import { FORMATS, validateFormat, scoreContest, simulationDates } from './scoring.js';
 import { aiConfigured, callModel, planMessages, explainMessages, problemMessages } from './ai.js';
 import { judgeConfigured, requestJudge, VERDICTS } from './judge.js';
 import { exampleFor, checkers } from './examples.js';
+import { hydroConfigured, requestHydroJudge } from './hydro.js';
+import { validLuoguUid, fetchLuoguProblem, luoguDraftProblem } from './luogu.js';
+import { zipEntries } from './csp.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.dirname(HERE);
@@ -121,6 +124,7 @@ export function createApp(options = {}) {
   fs.mkdirSync(path.join(dataDir, 'drafts'), { recursive: true, mode: 0o700 });
   fs.mkdirSync(path.join(dataDir, 'packages'), { recursive: true, mode: 0o700 });
   fs.mkdirSync(path.join(dataDir, 'csp'), { recursive: true, mode: 0o700 });
+  fs.mkdirSync(path.join(dataDir, 'attachments'), { recursive: true, mode: 0o700 });
   const db = sqlite(path.join(dataDir, 'yoho.sqlite'));
   seed(db);
   const nowFn = () => (options.now ? options.now() : nowMs());
@@ -136,6 +140,13 @@ export function createApp(options = {}) {
       judge: {
         url: env.YOHO_JUDGE_URL || setting(db, 'judge.url', ''),
         token: env.YOHO_JUDGE_TOKEN || setting(db, 'judge.token', ''),
+      },
+      hydro: {
+        url: env.YOHO_HYDRO_URL || setting(db, 'hydro.url', ''),
+        domain: env.YOHO_HYDRO_DOMAIN || setting(db, 'hydro.domain', 'system'),
+        username: env.YOHO_HYDRO_USERNAME || setting(db, 'hydro.username', ''),
+        password: env.YOHO_HYDRO_PASSWORD || setting(db, 'hydro.password', ''),
+        cookie: env.YOHO_HYDRO_COOKIE || setting(db, 'hydro.cookie', ''),
       },
       agent: {
         enabled: env.YOHO_AGENT_ENABLED === '1' || raw.enabled === true,
@@ -165,6 +176,71 @@ export function createApp(options = {}) {
       || null;
   }
 
+  function attachmentsFor(problemId) {
+    return db.prepare('SELECT id,name,size,sha256,mime,uploader,created FROM problem_attachments WHERE problem=? ORDER BY created, id').all(problemId)
+      .map((a) => ({ ...a, download: `/api/problems/${encodeURIComponent(problemId)}/attachments/${encodeURIComponent(a.id)}` }));
+  }
+
+  function safeAttachmentName(value) {
+    const name = String(value ?? '').normalize('NFC').trim();
+    if (!name || name.length > 100 || /[\\/\0\r\n]/.test(name) || name === '.' || name === '..') {
+      fail(422, '附件名无效（1–100 个字符，不能包含路径分隔符或换行）');
+    }
+    return name;
+  }
+
+  function attachmentMime(name) {
+    const ext = path.extname(name).toLowerCase();
+    return ({
+      '.pdf': 'application/pdf', '.txt': 'text/plain; charset=utf-8', '.md': 'text/plain; charset=utf-8',
+      '.zip': 'application/zip', '.in': 'application/octet-stream', '.out': 'application/octet-stream',
+      '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif',
+      '.doc': 'application/msword', '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      '.xls': 'application/vnd.ms-excel', '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      '.ppt': 'application/vnd.ms-powerpoint', '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    })[ext] || 'application/octet-stream';
+  }
+
+  function canManageProblem(row, user) {
+    return !!user && (user.role === 'admin' || row.owner === user.id);
+  }
+
+  // A published problem can be hidden from the public library while it belongs to
+  // an active contest whose policy is "contestants" or "after_end".
+  function problemAccess(row, user) {
+    if (user?.role === 'admin') return { visible: true, locked: false };
+    if (row.status !== 'published') return { visible: !!(user && row.owner === user.id), locked: false };
+    const current = nowFn();
+    const contests = db.prepare(`
+      SELECT c.* FROM contests c JOIN problemsets ps ON ps.contest=c.id
+      WHERE ps.problem=? AND c.published=1 AND c.end>?
+    `).all(row.id, current);
+    for (const c of contests) {
+      const policy = decodeJson(c.config).problemVisibility || 'public';
+      if (policy === 'after_end') return { visible: false, locked: true };
+      if (policy === 'contestants') {
+        if (current < c.start) return { visible: false, locked: true };
+        if (!user || !db.prepare('SELECT 1 FROM entries WHERE contest=? AND uid=?').get(c.id, user.id)) {
+          return { visible: false, locked: true };
+        }
+      }
+    }
+    return { visible: true, locked: false };
+  }
+
+  function contestProblemsVisible(c, user) {
+    if (user?.role === 'admin') return true;
+    const policy = decodeJson(c.config).problemVisibility || 'public';
+    const current = nowFn();
+    if (policy === 'after_end') return current >= c.end;
+    if (policy === 'contestants') {
+      if (current < c.start) return false;
+      if (current >= c.end) return true;
+      return !!(user && db.prepare('SELECT 1 FROM entries WHERE contest=? AND uid=?').get(c.id, user.id));
+    }
+    return true;
+  }
+
   function problemPublic(row, isAdmin = false, detail = false) {
     const spec = decodeJson(row.spec);
     const concepts = db.prepare(
@@ -177,6 +253,7 @@ export function createApp(options = {}) {
       status: row.status,
       source: row.source,
       license: row.license,
+      owner: row.owner || null,
       created: row.created,
       concepts,
       fileIo: spec.filename || null,
@@ -184,7 +261,11 @@ export function createApp(options = {}) {
       memoryMb: spec.memoryMb ?? 256,
       checkerType: spec.checkerType || 'default',
       type: spec.type || 'default',
-      needsJudge: !spec.cases || spec.cases.length === 0,
+      needsJudge: spec.type === 'remote_judge' ? !spec.remote?.target : (!spec.cases || spec.cases.length === 0),
+      remote: spec.remote || null,
+      remoteDomain: spec.remoteDomain || null,
+      remotePid: spec.remotePid || null,
+      sourceUrl: spec.sourceUrl || null,
       casesCount: Array.isArray(spec.cases) ? spec.cases.length : 0,
       subtasks: (spec.subtasks || []).map((s) => ({
         points: s.points, type: s.type, cases: s.cases.length,
@@ -195,6 +276,7 @@ export function createApp(options = {}) {
     };
     if (detail) out.statement = row.statement;
     if (isAdmin) out.spec = spec;
+    if (detail) out.attachments = attachmentsFor(row.id);
     return out;
   }
 
@@ -232,6 +314,7 @@ export function createApp(options = {}) {
       auto: meta.auto === true,
       date: meta.date || null,
       collector: cfg.collector === true,
+      problemVisibility: cfg.problemVisibility || 'public',
     };
   }
 
@@ -243,6 +326,7 @@ export function createApp(options = {}) {
     const problemRows = contestProblemRows(row.id);
     const problemMap = new Map(problemRows.map((p) => [p.id, p]));
     const hiddenBeforeStart = !isAdmin && now < row.start;
+    const showProblems = contestProblemsVisible(row, user);
     const submissions = db.prepare('SELECT * FROM submissions WHERE contest=? ORDER BY submitted_at, id').all(row.id);
     const scoringContest = {
       format: row.format, start: row.start, end: row.end, freeze: row.freeze,
@@ -265,12 +349,14 @@ export function createApp(options = {}) {
       last: r.last,
       cells: r.cells,
     }));
-    const publicProblems = problemRows.map((p) => {
+    const publicProblems = showProblems ? problemRows.map((p) => {
       const base = problemPublic(p, isAdmin, true);
       if (hiddenBeforeStart) { delete base.statement; base.hidden = true; }
       return { ...base, points: Number(p.contest_points ?? 100), ord: p.contest_ord };
-    });
-    const visibleSubs = (isAdmin ? submissions : submissions.filter((s) => s.uid === user.id)).map((s) => ({
+    }) : [];
+    const visibleSubs = (isAdmin ? submissions : submissions.filter((s) => s.uid === user?.id))
+      .filter((s) => isAdmin || showProblems || publicProblems.some((p) => p.id === s.problem))
+      .map((s) => ({
       id: s.id,
       problemId: s.problem,
       uid: s.uid,
@@ -288,8 +374,9 @@ export function createApp(options = {}) {
     const out = {
       ...contestSummary(row),
       problems: publicProblems,
-      board: ranked,
-      frozen: scored.frozen,
+      problemsHidden: !showProblems,
+      board: showProblems ? ranked : [],
+      frozen: showProblems ? scored.frozen : false,
       submissions: visibleSubs,
       rules: row.format === 'icpc'
         ? 'ICPC：按通过题数排名，同题数按罚时（每题首次 AC 时间 + 每次错误罚 20 分钟）。封榜期间不显示新结果。'
@@ -391,56 +478,167 @@ export function createApp(options = {}) {
     return uid('p');
   }
 
-  function importFromZipBuffer(buffer, { source = '手动导入', license = '未注明', adminId = null } = {}) {
+  function packageDirectoryEntries(root) {
+    const entries = [];
+    const walk = (dir, prefix = '') => {
+      for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (item.isSymbolicLink()) fail(422, '题包内不允许链接');
+        const name = prefix ? `${prefix}/${item.name}` : item.name;
+        const full = path.join(dir, item.name);
+        if (item.isDirectory()) walk(full, name);
+        else if (item.isFile()) entries.push([name, fs.readFileSync(full)]);
+        else fail(422, '题包包含特殊文件');
+      }
+    };
+    walk(root);
+    return entries;
+  }
+
+  function insertParsedProblem(pkg, { id, pid, packagePath, source, license, ownerId }) {
+    const inserted = tx(db, () => {
+      db.prepare(`
+        INSERT INTO problems (id,pid,title,statement,spec,package_path,source,license,status,created,owner)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?)
+      `).run(id, pid, pkg.title, pkg.statement, json(pkg.spec), packagePath, source, license, 'draft', nowFn(), ownerId || null);
+      return db.prepare('SELECT * FROM problems WHERE id=?').get(id);
+    });
+    // Map common Chinese/Hydro tag names to knowledge-graph concepts, best effort.
+    const tagList = Array.isArray(pkg.tags) ? pkg.tags : [];
+    const concepts = db.prepare('SELECT id, name FROM concepts').all();
+    for (const tag of tagList) {
+      const t = String(tag).toLowerCase().replace(/\s+/g, '');
+      if (!t) continue;
+      const match = concepts.find((c) =>
+        c.id.toLowerCase() === t || c.name.toLowerCase().replace(/\s+/g, '').includes(t) || t.includes(c.id.toLowerCase()));
+      if (match) db.prepare('INSERT OR IGNORE INTO links (problem, concept) VALUES (?,?)').run(id, match.id);
+    }
+    return problemPublic(inserted, true);
+  }
+
+  /**
+   * Import one or many Hydro problems from a ZIP. Hydro bundles such as ybtbas.zip
+   * contain one top-level directory per problem and are imported as a batch.
+   */
+  function importFromZipBuffer(buffer, { source = '手动导入', license = '未注明', adminId = null, ownerId = null } = {}) {
     if (buffer.length > archiveLimits.packed) fail(413, '题包超过 64 MiB');
-    const id = createImportId();
-    const zipPath = path.join(dataDir, 'packages', id + '.zip');
-    const unpackDir = path.join(dataDir, 'packages', id);
-    fs.mkdirSync(unpackDir, { recursive: true });
+    const batchId = uid('p');
+    const zipPath = path.join(dataDir, 'packages', batchId + '.zip');
+    const unpackDir = path.join(dataDir, 'packages', batchId);
+    const createdFiles = [];
+    let keepOriginalZip = false;
+    fs.mkdirSync(unpackDir, { recursive: true, mode: 0o700 });
     fs.writeFileSync(zipPath, buffer, { mode: 0o600 });
     try {
       unpack(zipPath, unpackDir);
-      const pkg = readPackage(unpackDir);
-      if (!pkg.supported) fail(422, '暂不支持该 Hydro 题型（仅支持普通程序题）');
-      let pid = pkg.pid && /^[A-Za-z0-9_-]{2,20}$/.test(pkg.pid) ? pkg.pid : null;
-      if (pid && db.prepare('SELECT 1 FROM problems WHERE pid=?').get(pid)) {
-        fail(409, `题号 ${pid} 已存在，请修改题包中的 pid 后再导入`);
+      const roots = findPackageRoots(unpackDir);
+      if (!roots.length) fail(422, '题包中找不到 problem.yaml');
+      const multi = roots.length > 1;
+      const prepared = [];
+      const errors = [];
+      for (const root of roots) {
+        try {
+          const pkg = readPackage(root);
+          if (!pkg.supported) fail(422, '暂不支持该 Hydro 题型（当前支持普通程序题与 remote_judge）');
+          prepared.push({ root, pkg });
+        } catch (e) {
+          if (!multi) throw e;
+          errors.push({ dir: path.relative(unpackDir, root) || '.', error: e.message });
+        }
       }
-      if (!pid) pid = 'P' + crypto.randomBytes(3).toString('hex').toUpperCase();
-      const spec = pkg.spec;
-      const inserted = tx(db, () => {
-        db.prepare(`
-          INSERT INTO problems (id,pid,title,statement,spec,package_path,source,license,status,created)
-          VALUES (?,?,?,?,?,?,?,?,?,?)
-        `).run(id, pid, pkg.title, pkg.statement, json(spec), zipPath, source, license, 'draft', nowFn());
-        return db.prepare('SELECT * FROM problems WHERE id=?').get(id);
-      });
-      // Map common Chinese/Hydro tag names to knowledge-graph concepts, best effort.
-      const tagList = Array.isArray(pkg.tags) ? pkg.tags : [];
-      const concepts = db.prepare('SELECT id, name FROM concepts').all();
-      for (const tag of tagList) {
-        const t = String(tag).toLowerCase().replace(/\s+/g, '');
-        const match = concepts.find((c) =>
-          c.id.toLowerCase() === t || c.name.toLowerCase().replace(/\s+/g, '').includes(t) || t.includes(c.id.toLowerCase()));
-        if (match) db.prepare('INSERT OR IGNORE INTO links (problem, concept) VALUES (?,?)').run(id, match.id);
+      const imported = [];
+      const seen = new Set();
+      for (const { root, pkg } of prepared) {
+        let pid = pkg.pid && /^[A-Za-z0-9_-]{2,20}$/.test(pkg.pid) ? pkg.pid : null;
+        if (pid && (seen.has(pid) || db.prepare('SELECT 1 FROM problems WHERE pid=?').get(pid))) {
+          if (!multi) fail(409, `题号 ${pid} 已存在，请修改题包中的 pid 后再导入`);
+          errors.push({ dir: path.relative(unpackDir, root) || '.', pid, error: `题号 ${pid} 已存在` });
+          continue;
+        }
+        if (!pid) {
+          do { pid = 'P' + crypto.randomBytes(3).toString('hex').toUpperCase(); }
+          while (seen.has(pid) || db.prepare('SELECT 1 FROM problems WHERE pid=?').get(pid));
+        }
+        seen.add(pid);
+        const id = createImportId();
+        const remote = pkg.spec.type === 'remote_judge';
+        let packagePath = null;
+        if (!remote) {
+          if (!multi) {
+            packagePath = zipPath;
+            keepOriginalZip = true;
+          } else {
+            packagePath = path.join(dataDir, 'packages', id + '.zip');
+            fs.writeFileSync(packagePath, zipEntries(packageDirectoryEntries(root)), { mode: 0o600 });
+            createdFiles.push(packagePath);
+          }
+        }
+        imported.push(insertParsedProblem(pkg, {
+          id, pid, packagePath, source, license, ownerId: ownerId || adminId || null,
+        }));
       }
-      return problemPublic(inserted, true);
+      if (!imported.length) fail(422, '题包没有可导入的题目' + (errors.length ? '：' + errors.slice(0, 3).map((e) => e.error).join('；') : ''));
+      fs.rmSync(unpackDir, { recursive: true, force: true });
+      if (!keepOriginalZip) fs.rmSync(zipPath, { force: true });
+      if (roots.length === 1 && imported.length === 1) return { ...imported[0], imported: 1, skipped: 0, errors };
+      return { imported: imported.length, skipped: errors.length, errors, problems: imported };
     } catch (e) {
       fs.rmSync(unpackDir, { recursive: true, force: true });
-      fs.rmSync(zipPath, { force: true });
+      if (!keepOriginalZip) fs.rmSync(zipPath, { force: true });
+      for (const file of createdFiles) fs.rmSync(file, { force: true });
       if (/^\d{3}:/.test(e.message)) throw e;
       fail(422, '题包解析失败：' + e.message);
     }
   }
 
+  function resolveProblemSelections(input) {
+    let refs;
+    if (typeof input === 'string') refs = input.split(/[\s,，;；]+/).filter(Boolean).map((uid) => ({ uid }));
+    else if (Array.isArray(input)) refs = input;
+    else fail(422, '请提供题目 UID 列表');
+    if (refs.length > 1000) fail(422, '题量过大');
+    const missing = [];
+    const out = [];
+    const seen = new Set();
+    for (const item of refs) {
+      const ref = typeof item === 'string' ? item : item?.uid ?? item?.pid ?? item?.id ?? item?.problem;
+      if (!ref) continue;
+      const row = problemRow(String(ref).trim());
+      if (!row) { missing.push(String(ref)); continue; }
+      if (seen.has(row.id)) continue;
+      seen.add(row.id);
+      out.push({ id: row.id, points: Number(item?.points ?? 100), row });
+    }
+    if (missing.length) fail(422, '题目 UID 不存在：' + missing.slice(0, 12).join(', ') + (missing.length > 12 ? ' 等' : ''));
+    return out;
+  }
+
+  function makeManualProblemZip({ pid, title, statement, timeMs, memoryMb, filename, cases }) {
+    const enc = (value) => Buffer.from(String(value), 'utf8');
+    const config = ['type: default', filename ? `filename: ${filename}` : null,
+      `time: ${timeMs}ms`, `memory: ${memoryMb}m`].filter(Boolean).join('\n') + '\n';
+    const entries = [
+      ['problem.yaml', enc(`title: ${JSON.stringify(title)}\npid: ${JSON.stringify(pid)}\n`)],
+      ['problem_zh.md', enc(statement)],
+      ['testdata/config.yaml', enc(config)],
+    ];
+    cases.forEach((c, i) => {
+      entries.push([`testdata/${i + 1}.in`, enc(c.input)]);
+      entries.push([`testdata/${i + 1}.out`, enc(c.output)]);
+    });
+    return zipEntries(entries);
+  }
+
   function createContest(contest, ownerId) {
     validateFormat(contest.format);
+    const problemVisibility = contest.problemVisibility || 'public';
+    if (!['public', 'contestants', 'after_end'].includes(problemVisibility)) fail(422, '题目可见性策略无效');
     const id = uid('contest');
     const cfg = {
       collector: contest.collector === true || (contest.collector !== false && contest.format === 'csp'),
       extensions: ['cpp', 'cc', 'c'],
       maxSize: 1024 * 1024,
       slugs: {},
+      problemVisibility,
     };
     if (cfg.collector) cfg.collectorToken = randomToken(24);
     const meta = { auto: contest.auto === true, goalId: contest.goalId || null, date: contest.date || null };
@@ -500,6 +698,10 @@ export function createApp(options = {}) {
         slugs[pr.id] = slug;
       }
     }
+    if (body.problemVisibility !== undefined) {
+      if (!['public', 'contestants', 'after_end'].includes(body.problemVisibility)) fail(422, '题目可见性策略无效');
+      cfg.problemVisibility = body.problemVisibility;
+    }
     tx(db, () => {
       db.prepare('DELETE FROM problemsets WHERE contest=?').run(row.id);
       problems.forEach((p, i) => {
@@ -530,23 +732,31 @@ export function createApp(options = {}) {
 
   async function judgeContest(contestRow) {
     const cfg = getSettings();
-    if (!judgeConfigured(cfg)) fail(503, '尚未配置评测服务（YOHO_JUDGE_URL）');
     const subs = db.prepare("SELECT * FROM submissions WHERE contest=? AND status IN ('queued','error') ORDER BY submitted_at").all(contestRow.id);
     for (const sub of subs) {
       const problem = problemRow(sub.problem);
       if (!problem) continue;
       let result;
       try {
-        const god = await requestJudge(cfg, {
-          submission: sub, problem, packagePath: problem.package_path, fs,
-        });
-        result = { verdict: god.verdict, score: god.score, detailed: json({ cases: god.cases, message: god.message }) };
+        const problemSpec = decodeJson(problem.spec);
+        const god = problemSpec.type === 'remote_judge'
+          ? await requestHydroJudge(cfg.hydro, sub, problem, {
+            fetchImpl: options.fetchImpl || fetch,
+            pollIntervalMs: options.hydroPollMs ?? 700,
+            pollTimeoutMs: options.hydroPollTimeoutMs ?? 90000,
+          })
+          : await requestJudge(cfg, { submission: sub, problem, packagePath: problem.package_path, fs });
+        result = {
+          verdict: god.verdict, score: god.score,
+          detailed: json({ cases: god.cases, message: god.message, hydro: god.hydro || null }),
+          hydroUrl: god.hydro?.url || null, hydroId: god.hydro?.rid || null,
+        };
       } catch (e) {
         result = { verdict: null, score: 0, detailed: json({ message: e.message }) };
       }
       if (result.verdict) {
-        db.prepare("UPDATE submissions SET status='done', verdict=?, score=?, detailed=? WHERE id=?")
-          .run(result.verdict, result.score, result.detailed, sub.id);
+        db.prepare("UPDATE submissions SET status='done', verdict=?, score=?, detailed=?, hydro_url=COALESCE(?,hydro_url), hydro_id=COALESCE(?,hydro_id) WHERE id=?")
+          .run(result.verdict, result.score, result.detailed, result.hydroUrl || null, result.hydroId || null, sub.id);
         recordAttempt(sub, problem, result.verdict, result.score);
       } else {
         db.prepare("UPDATE submissions SET status='error', detailed=? WHERE id=?").run(result.detailed, sub.id);
@@ -741,16 +951,17 @@ export function createApp(options = {}) {
     // ---------- public ----------
     if (method === 'GET' && pathname === '/api/public/health') {
       return { ok: true, setupRequired: db.prepare('SELECT COUNT(*) AS n FROM users').get().n === 0, version: '0.1.0', features: {
-        ai: aiConfigured(settings), judge: judgeConfigured(settings), hydro: false, autoScheduler: true,
+        ai: aiConfigured(settings), judge: judgeConfigured(settings), hydro: hydroConfigured(settings.hydro), autoScheduler: true,
       } };
     }
     if (method === 'GET' && pathname === '/api/public/problems') {
-      return db.prepare("SELECT * FROM problems WHERE status='published' ORDER BY created DESC").all().map((p) => publicProblem(p, false));
+      return db.prepare("SELECT * FROM problems WHERE status='published' ORDER BY created DESC").all()
+        .filter((p) => problemAccess(p, null).visible).map((p) => publicProblem(p, false));
     }
     let m = /^\/api\/public\/problems\/([^/]+)$/.exec(pathname);
     if (method === 'GET' && m) {
       const p = problemRow(decodeURIComponent(m[1]));
-      if (!p || p.status !== 'published') fail(404, '题目不存在');
+      if (!p || p.status !== 'published' || !problemAccess(p, null).visible) fail(404, '题目不存在');
       return problemPublic(p, false, true);
     }
     if (method === 'GET' && pathname === '/api/public/contests') {
@@ -892,7 +1103,7 @@ export function createApp(options = {}) {
       return {
         user, graph: { nodes: graph.nodes.map((n) => ({ ...n })), weak },
         goals, todayPlan: getTodayPlan(user.id, day), upcoming, serverNow: nowFn(),
-        features: { ai: aiConfigured(settings), judge: judgeConfigured(settings) },
+        features: { ai: aiConfigured(settings), judge: judgeConfigured(settings), hydro: hydroConfigured(settings.hydro) },
         isAdmin,
       };
     }
@@ -932,6 +1143,44 @@ export function createApp(options = {}) {
       db.prepare('UPDATE goals SET active=0 WHERE id=?').run(g.id);
       return { ok: true };
     }
+    m = /^\/api\/problems\/([^/]+)\/testdata$/.exec(pathname);
+    if (method === 'POST' && m) {
+      const p = problemRow(decodeURIComponent(m[1]));
+      if (!p || !problemAccess(p, user).visible) fail(404, '题目不存在');
+      if (!canManageProblem(p, user)) fail(403, '只有题目创建者或管理员可以更新测试数据');
+      const spec = decodeJson(p.spec);
+      if (spec.type !== 'default') fail(409, '只有本地普通程序题可以上传测试点；远程题由 Hydro 评测');
+      const body = await readJson(req, 4 * 1024 * 1024);
+      if (!Array.isArray(body.cases) || !body.cases.length || body.cases.length > 100) fail(422, '测试点需为 1–100 个');
+      const normalizedCases = body.cases.map((c, i) => {
+        if (!c || typeof c !== 'object' || typeof c.input !== 'string' || typeof c.output !== 'string') {
+          fail(422, `第 ${i + 1} 个测试点需要 input 和 output 文本`);
+        }
+        if (Buffer.byteLength(c.input) + Buffer.byteLength(c.output) > 64 * 1024) fail(422, `第 ${i + 1} 个测试点过大`);
+        return { input: c.input, output: c.output };
+      });
+      const filename = body.filename === undefined ? spec.filename : (String(body.filename).trim() || null);
+      if (filename && !/^[A-Za-z0-9_]{1,32}$/.test(filename)) fail(422, '文件 IO 前缀只允许 ASCII 字母、数字、下划线');
+      const tempDir = path.join(dataDir, 'packages', p.id + '-unpack');
+      fs.rmSync(tempDir, { recursive: true, force: true });
+      fs.mkdirSync(tempDir, { recursive: true, mode: 0o700 });
+      const zipPath = path.join(dataDir, 'packages', p.id + '.zip');
+      try {
+        const archive = makeManualProblemZip({
+          pid: p.pid, title: p.title, statement: p.statement,
+          timeMs: spec.timeMs, memoryMb: spec.memoryMb, filename, cases: normalizedCases,
+        });
+        fs.writeFileSync(zipPath, archive, { mode: 0o600 });
+        unpack(zipPath, tempDir);
+        const pkg = readPackage(tempDir);
+        pkg.spec.samples = spec.samples || [];
+        db.prepare('UPDATE problems SET spec=?, package_path=? WHERE id=?').run(json(pkg.spec), zipPath, p.id);
+      } finally {
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+      audit(db, user.id, 'problem.testdata.update', { problemId: p.id, cases: normalizedCases.length });
+      return problemPublic(db.prepare('SELECT * FROM problems WHERE id=?').get(p.id), true, true);
+    }
 
     // ---------- plans ----------
     if (method === 'GET' && pathname === '/api/plans') {
@@ -967,13 +1216,119 @@ export function createApp(options = {}) {
     // ---------- problems ----------
     if (method === 'GET' && pathname === '/api/problems') {
       const rows = db.prepare('SELECT * FROM problems ORDER BY created DESC').all();
-      return rows.filter((p) => isAdmin || p.status === 'published').map((p) => publicProblem(p, isAdmin));
+      return rows.filter((p) => isAdmin
+        || (p.status === 'published' && problemAccess(p, user).visible)
+        || (p.status !== 'published' && p.owner === user.id))
+        .map((p) => publicProblem(p, isAdmin));
     }
     m = /^\/api\/problems\/([^/]+)$/.exec(pathname);
     if (method === 'GET' && m) {
       const p = problemRow(decodeURIComponent(m[1]));
-      if (!p || (!isAdmin && p.status !== 'published')) fail(404, '题目不存在');
-      return problemPublic(p, isAdmin, true);
+      if (!p || !problemAccess(p, user).visible) fail(404, '题目不存在');
+      const canManage = canManageProblem(p, user);
+      return problemPublic(p, canManage, true);
+    }
+    if (method === 'POST' && pathname === '/api/problems') {
+      const body = await readJson(req, 4 * 1024 * 1024);
+      const title = typeof body.title === 'string' ? body.title.trim() : '';
+      const statement = typeof body.statement === 'string' ? body.statement.trim() : '';
+      if (title.length < 2 || title.length > 120) fail(422, '题目名称需要 2–120 个字符');
+      if (!statement || statement.length > 60000) fail(422, '题面不能为空且不超过 60000 个字符');
+      const timeMs = Number(body.timeMs ?? 1000);
+      const memoryMb = Number(body.memoryMb ?? 256);
+      if (!Number.isInteger(timeMs) || timeMs < 100 || timeMs > 60000) fail(422, '时间限制需为 100–60000 ms 的整数');
+      if (!Number.isInteger(memoryMb) || memoryMb < 16 || memoryMb > 1024) fail(422, '内存限制需为 16–1024 MiB 的整数');
+      const filename = body.filename == null || String(body.filename).trim() === '' ? null : String(body.filename).trim();
+      if (filename && !/^[A-Za-z0-9_]{1,32}$/.test(filename)) fail(422, '文件 IO 前缀只允许 ASCII 字母、数字、下划线');
+      const cases = body.cases === undefined ? [] : body.cases;
+      if (!Array.isArray(cases) || cases.length > 100) fail(422, '测试点需为数组且不超过 100 个');
+      const normalizedCases = cases.map((c, i) => {
+        if (!c || typeof c !== 'object' || typeof c.input !== 'string' || typeof c.output !== 'string') {
+          fail(422, `第 ${i + 1} 个测试点需要 input 和 output 文本`);
+        }
+        if (Buffer.byteLength(c.input) + Buffer.byteLength(c.output) > 64 * 1024) fail(422, `第 ${i + 1} 个测试点过大`);
+        return { input: c.input, output: c.output };
+      });
+      let pid = typeof body.pid === 'string' && body.pid.trim() ? body.pid.trim() : null;
+      if (pid && !/^[A-Za-z][A-Za-z0-9_-]{1,19}$/.test(pid)) fail(422, '题目 UID 需以字母开头，2–20 位字母数字下划线');
+      if (pid && db.prepare('SELECT 1 FROM problems WHERE pid=?').get(pid)) fail(409, `题目 UID ${pid} 已存在`);
+      if (!pid) {
+        do { pid = 'U' + crypto.randomBytes(3).toString('hex').toUpperCase(); }
+        while (db.prepare('SELECT 1 FROM problems WHERE pid=?').get(pid));
+      }
+      const source = `用户自建（${user.name}）`;
+      const license = String(body.license || '用户自建原创，保留所有权利').slice(0, 160);
+      let problemId;
+      if (normalizedCases.length) {
+        const archive = makeManualProblemZip({ pid, title, statement, timeMs, memoryMb, filename, cases: normalizedCases });
+        const imported = importFromZipBuffer(archive, { source, license, ownerId: user.id });
+        problemId = imported.id;
+      } else {
+        const id = uid('p');
+        const spec = {
+          type: 'default', filename, timeMs, memoryMb, checkerType: 'default',
+          cases: [], subtasks: [], samples: [],
+        };
+        db.prepare(`INSERT INTO problems (id,pid,title,statement,spec,package_path,source,license,status,created,owner)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(id, pid, title, statement, json(spec), null, source, license, 'draft', nowFn(), user.id);
+        problemId = id;
+      }
+      const createdRow = db.prepare('SELECT * FROM problems WHERE id=?').get(problemId);
+      audit(db, user.id, 'problem.create', { problemId });
+      return problemPublic(createdRow, true, true);
+    }
+    m = /^\/api\/problems\/([^/]+)\/attachments$/.exec(pathname);
+    if (method === 'POST' && m) {
+      const p = problemRow(decodeURIComponent(m[1]));
+      if (!p || !problemAccess(p, user).visible) fail(404, '题目不存在');
+      if (!canManageProblem(p, user)) fail(403, '只有题目创建者或管理员可以上传附件');
+      const body = await readJson(req, 16 * 1024 * 1024);
+      const name = safeAttachmentName(body.name);
+      const buf = base64DecodeStrict(body.contentBase64, 8 * 1024 * 1024);
+      if (!buf.length) fail(422, '附件不能为空');
+      if (db.prepare('SELECT COUNT(*) AS n FROM problem_attachments WHERE problem=?').get(p.id).n >= 20) fail(422, '每道题最多 20 个附件');
+      if (db.prepare('SELECT 1 FROM problem_attachments WHERE problem=? AND name=?').get(p.id, name)) fail(409, '同名附件已存在，请先删除原附件');
+      const id = uid('att');
+      const dir = path.join(dataDir, 'attachments', p.id);
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const file = path.join(dir, id);
+      fs.writeFileSync(file, buf, { mode: 0o600 });
+      const digest = crypto.createHash('sha256').update(buf).digest('hex');
+      db.prepare('INSERT INTO problem_attachments (id,problem,name,size,sha256,mime,path,uploader,created) VALUES (?,?,?,?,?,?,?,?,?)')
+        .run(id, p.id, name, buf.length, digest, attachmentMime(name), file, user.id, nowFn());
+      audit(db, user.id, 'problem.attachment.upload', { problemId: p.id, attachmentId: id, name });
+      return { ok: true, attachment: attachmentsFor(p.id).find((a) => a.id === id) };
+    }
+    m = /^\/api\/problems\/([^/]+)\/attachments\/([^/]+)$/.exec(pathname);
+    if (method === 'GET' && m) {
+      const p = problemRow(decodeURIComponent(m[1]));
+      if (!p || !problemAccess(p, user).visible) fail(404, '题目不存在');
+      const att = db.prepare('SELECT * FROM problem_attachments WHERE id=? AND problem=?').get(m[2], p.id);
+      if (!att) fail(404, '附件不存在');
+      const file = path.join(dataDir, 'attachments', p.id, att.id);
+      let stat;
+      try { stat = fs.statSync(file); } catch { fail(404, '附件文件缺失'); }
+      if (!stat.isFile()) fail(404, '附件不存在');
+      res.writeHead(200, {
+        'Content-Type': att.mime || 'application/octet-stream',
+        'Content-Length': stat.size,
+        'Content-Disposition': `attachment; filename="download"; filename*=UTF-8''${encodeURIComponent(att.name)}`,
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'private, no-store',
+      });
+      fs.createReadStream(file).pipe(res);
+      return undefined;
+    }
+    if (method === 'DELETE' && m) {
+      const p = problemRow(decodeURIComponent(m[1]));
+      if (!p || !problemAccess(p, user).visible) fail(404, '题目不存在');
+      if (!canManageProblem(p, user)) fail(403, '只有题目创建者或管理员可以删除附件');
+      const att = db.prepare('SELECT * FROM problem_attachments WHERE id=? AND problem=?').get(m[2], p.id);
+      if (!att) fail(404, '附件不存在');
+      fs.rmSync(path.join(dataDir, 'attachments', p.id, att.id), { force: true });
+      db.prepare('DELETE FROM problem_attachments WHERE id=?').run(att.id);
+      audit(db, user.id, 'problem.attachment.delete', { problemId: p.id, attachmentId: att.id, name: att.name });
+      return { ok: true };
     }
     if (method === 'POST' && pathname === '/api/problems/import') {
       if (!isAdmin) fail(403, '需要管理员权限');
@@ -993,9 +1348,14 @@ export function createApp(options = {}) {
       const p = problemRow(m[1]);
       if (!p) fail(404, '题目不存在');
       const spec = decodeJson(p.spec);
-      if (!Array.isArray(spec.cases) || spec.cases.length === 0) fail(409, '该题没有测试数据，不能发布');
-      if (spec.type !== 'default' || spec.checkerType !== 'default') fail(409, '当前版本仅支持默认比较器的普通程序题');
-      if (!p.package_path || !fs.existsSync(p.package_path)) fail(409, '题包文件缺失，不能发布');
+      if (spec.type === 'remote_judge') {
+        if (!spec.remote?.target || !spec.remote?.subType) fail(409, '远程评测题缺少 target/subType');
+        if (!hydroConfigured(settings.hydro)) fail(409, '请先在管理台配置 Hydro 远程评测服务（URL、域和机器人账号/Cookie），再发布远程题');
+      } else {
+        if (!Array.isArray(spec.cases) || spec.cases.length === 0) fail(409, '该题没有测试数据，不能发布');
+        if (spec.type !== 'default' || spec.checkerType !== 'default') fail(409, '当前版本仅支持默认比较器的普通程序题');
+        if (!p.package_path || !fs.existsSync(p.package_path)) fail(409, '题包文件缺失，不能发布');
+      }
       db.prepare("UPDATE problems SET status='published' WHERE id=?").run(p.id);
       return problemPublic(db.prepare('SELECT * FROM problems WHERE id=?').get(p.id), true, true);
     }
@@ -1009,6 +1369,24 @@ export function createApp(options = {}) {
       db.prepare('DELETE FROM links WHERE problem=?').run(p.id);
       db.prepare('INSERT INTO links (problem, concept) VALUES (?,?)').run(p.id, body.conceptId);
       return problemPublic(p, true, true);
+    }
+    m = /^\/api\/problems\/([^/]+)\/remote$/.exec(pathname);
+    if (method === 'POST' && m) {
+      if (!isAdmin) fail(403, '需要管理员权限');
+      const p = problemRow(m[1]);
+      if (!p) fail(404, '题目不存在');
+      const spec = decodeJson(p.spec);
+      if (spec.type !== 'remote_judge') fail(409, '只有 remote_judge 题目可以配置 Hydro 远程映射');
+      const body = await readJson(req);
+      const domain = typeof body.remoteDomain === 'string' ? body.remoteDomain.trim() : '';
+      const pid = typeof body.remotePid === 'string' ? body.remotePid.trim() : '';
+      if (domain && !/^[A-Za-z0-9_-]{1,40}$/.test(domain)) fail(422, 'Hydro 域 ID 无效');
+      if (pid && !/^[A-Za-z0-9_.-]{1,80}$/.test(pid)) fail(422, 'Hydro 题目 UID 无效');
+      if (domain) spec.remoteDomain = domain; else delete spec.remoteDomain;
+      if (pid) spec.remotePid = pid; else delete spec.remotePid;
+      db.prepare('UPDATE problems SET spec=? WHERE id=?').run(json(spec), p.id);
+      audit(db, user.id, 'problem.remote.update', { problemId: p.id, remoteDomain: domain || null, remotePid: pid || null });
+      return problemPublic(db.prepare('SELECT * FROM problems WHERE id=?').get(p.id), true, true);
     }
 
     // ---------- contests ----------
@@ -1026,15 +1404,20 @@ export function createApp(options = {}) {
       const freeze = body.freeze == null || body.freeze === '' ? null : Number(body.freeze);
       if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) fail(422, '比赛时间无效');
       if (freeze != null && (!Number.isFinite(freeze) || freeze < start || freeze > end)) fail(422, '封榜时间必须在比赛期间');
-      const problems = (Array.isArray(body.problems) ? body.problems : []).map((p) => ({
-        id: problemRow(p.id || p.problem)?.id,
-        points: Number(p.points ?? 100),
-      })).filter((p) => p.id);
+      const input = body.problemUids !== undefined ? body.problemUids : body.problems;
+      if (input === undefined) fail(422, '创建比赛需要输入题目 UID（problemUids）');
+      const selections = resolveProblemSelections(input);
+      if (!selections.length) fail(422, '创建比赛需要至少输入一个题目 UID');
+      for (const s of selections) {
+        if (s.row.status !== 'published') fail(422, `题目 ${s.row.pid} 尚未发布，不能加入比赛`);
+      }
+      const problems = selections.map((s) => ({ id: s.id, points: s.points }));
       if (body.publish === true && problems.length === 0) fail(422, '发布比赛前至少加入一道题');
       const created = createContest({
         title: body.title.trim(), format: body.format, start, end, freeze,
         publish: body.publish === true,
         collector: body.format === 'csp' ? body.collector !== false : false,
+        problemVisibility: body.problemVisibility,
         problems, examNo: body.examNo || 'SELF',
         entries: [{ examNo: body.examNo || 'SELF', uid: user.id }],
       }, user.id);
@@ -1053,7 +1436,16 @@ export function createApp(options = {}) {
       const c = db.prepare('SELECT * FROM contests WHERE id=?').get(m[1]);
       if (!c) fail(404, '比赛不存在');
       const body = await readJson(req);
-      const updated = configureContest(c, { ...body, publish: body.publish === true || !!c.published });
+      const patch = { ...body, publish: body.publish === true || !!c.published };
+      if (body.problemUids !== undefined || Array.isArray(body.problems)) {
+        const selections = resolveProblemSelections(body.problemUids !== undefined ? body.problemUids : body.problems);
+        if (!selections.length) fail(422, '比赛至少保留一道题目');
+        for (const s of selections) {
+          if (s.row.status !== 'published') fail(422, `题目 ${s.row.pid} 尚未发布，不能加入比赛`);
+        }
+        patch.problems = selections.map((s) => ({ id: s.id, points: s.points }));
+      }
+      const updated = configureContest(c, patch);
       if (body.publish === true && db.prepare('SELECT COUNT(*) AS n FROM problemsets WHERE contest=?').get(c.id).n === 0) {
         db.prepare('UPDATE contests SET published=0 WHERE id=?').run(c.id);
         fail(422, '发布比赛前至少加入一道题');
@@ -1068,6 +1460,7 @@ export function createApp(options = {}) {
       const current = nowFn();
       if (current < c.start) fail(409, '比赛尚未开始');
       if (current >= c.end) fail(409, '比赛已结束');
+      if (!contestProblemsVisible(c, user)) fail(403, '题目在本场比赛结束前不可见');
       const body = await readJson(req);
       const problem = problemRow(body.problemId);
       if (!problem || !db.prepare('SELECT 1 FROM problemsets WHERE contest=? AND problem=?').get(c.id, problem.id)) fail(422, '题目不在本场比赛中');
@@ -1105,7 +1498,7 @@ export function createApp(options = {}) {
     if (method === 'POST' && pathname === '/api/ai/explain') {
       const body = await readJson(req);
       const problem = problemRow(body.problemId);
-      if (!problem || (!isAdmin && problem.status !== 'published')) fail(404, '题目不存在');
+      if (!problem || (!isAdmin && (problem.status !== 'published' || !problemAccess(problem, user).visible))) fail(404, '题目不存在');
       if (!aiConfigured(settings)) fail(503, '未配置 AI 模型，请在管理台设置');
       if (typeof body.code !== 'string' || typeof body.question !== 'string') fail(422, '需要代码片段和问题');
       const data = await callModel(settings, explainMessages({
@@ -1132,11 +1525,17 @@ export function createApp(options = {}) {
             ai: { endpoint: settings.ai.endpoint, model: settings.ai.model, hasKey: !!settings.ai.apiKey },
             judge: { url: settings.judge.url, hasToken: !!settings.judge.token },
             agent: settings.agent,
+            hydro: {
+              url: settings.hydro.url, domain: settings.hydro.domain,
+              username: settings.hydro.username, hasPassword: !!settings.hydro.password,
+              hasCookie: !!settings.hydro.cookie,
+            },
           },
           envLocked: {
             ai: !!(env.YOHO_MODEL_ENDPOINT || env.YOHO_MODEL_NAME || env.YOHO_MODEL_KEY),
             judge: !!(env.YOHO_JUDGE_URL || env.YOHO_JUDGE_TOKEN),
             agent: env.YOHO_AGENT_ENABLED === '1' || env.YOHO_AGENT_AUTO_APPROVE === '1',
+            hydro: !!(env.YOHO_HYDRO_URL || env.YOHO_HYDRO_DOMAIN || env.YOHO_HYDRO_USERNAME || env.YOHO_HYDRO_PASSWORD || env.YOHO_HYDRO_COOKIE),
           },
         };
       }
@@ -1167,6 +1566,61 @@ export function createApp(options = {}) {
         if (typeof body.token === 'string' && body.token.trim()) setSetting(db, 'judge.token', body.token.trim());
         if (body.clearToken === true) setSetting(db, 'judge.token', '');
         return { ok: true };
+      }
+      if (method === 'POST' && pathname === '/api/admin/hydro') {
+        const body = await readJson(req);
+        if (body.url === '') setSetting(db, 'hydro.url', '');
+        else if (typeof body.url === 'string') {
+          const u = new URL(body.url);
+          const local = ['127.0.0.1', 'localhost', '::1'].includes(u.hostname);
+          if (u.protocol !== 'https:' && !(local && u.protocol === 'http:')) fail(422, 'Hydro 地址必须是 HTTPS（本机回环可用 HTTP）');
+          setSetting(db, 'hydro.url', body.url.trim().replace(/\/+$/, ''));
+        }
+        if (typeof body.domain === 'string') {
+          const domain = body.domain.trim() || 'system';
+          if (!/^[A-Za-z0-9_-]{1,40}$/.test(domain)) fail(422, 'Hydro 域 ID 无效');
+          setSetting(db, 'hydro.domain', domain);
+        }
+        if (typeof body.username === 'string') setSetting(db, 'hydro.username', body.username.trim().slice(0, 120));
+        if (typeof body.password === 'string' && body.password.trim()) setSetting(db, 'hydro.password', body.password.trim());
+        if (body.clearPassword === true) setSetting(db, 'hydro.password', '');
+        if (typeof body.cookie === 'string' && body.cookie.trim()) setSetting(db, 'hydro.cookie', body.cookie.trim().slice(0, 8000));
+        if (body.clearCookie === true) setSetting(db, 'hydro.cookie', '');
+        return { ok: true };
+      }
+      if (method === 'POST' && pathname === '/api/admin/luogu/import') {
+        const body = await readJson(req, 1024 * 1024);
+        const raw = Array.isArray(body.uids) ? body.uids : String(body.uids ?? body.uid ?? '').split(/[\s,，;；]+/).filter(Boolean);
+        const uids = [...new Set(raw.map((x) => String(x).trim()).filter(Boolean))];
+        if (!uids.length) fail(422, '请输入洛谷题号（例如 P1001）');
+        if (uids.length > 20) fail(422, '一次最多抓取 20 道题');
+        if (body.authorized !== true) fail(422, '请先确认你已获得题面再使用授权（或仅作个人学习引用）');
+        const license = String(body.license || '').trim().slice(0, 160);
+        if (!license) fail(422, '请填写授权/许可说明，拒绝将未授权题面作为原创题处理');
+        const imported = [];
+        const errors = [];
+        const delayMs = options.luoguDelayMs ?? 1500;
+        for (let i = 0; i < uids.length; i++) {
+          const uidValue = uids[i];
+          try {
+            if (!validLuoguUid(uidValue)) fail(422, '洛谷题号格式无效（例如 P1001）');
+            if (i > 0 && delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
+            const lp = await fetchLuoguProblem(uidValue, { fetchImpl: options.fetchImpl || fetch });
+            if (db.prepare('SELECT 1 FROM problems WHERE pid=?').get(lp.uid)) fail(409, `题目 UID ${lp.uid} 已存在`);
+            const id = createImportId();
+            const pkg = luoguDraftProblem(lp, license);
+            const item = insertParsedProblem(pkg, {
+              id, pid: lp.uid, packagePath: null,
+              source: `洛谷题面 ${uidValue} · ${lp.url}`, license, ownerId: user.id,
+            });
+            audit(db, user.id, 'problem.luogu.import', { problemId: id, uid: lp.uid, source: lp.url, license });
+            imported.push(item);
+          } catch (e) {
+            errors.push({ uid: uidValue, error: e.message });
+          }
+        }
+        if (!imported.length && errors.length) throw new Error(errors[0].error);
+        return { imported: imported.length, problems: imported, skipped: errors.length, errors };
       }
       if (method === 'POST' && pathname === '/api/admin/agent') {
         const body = await readJson(req);

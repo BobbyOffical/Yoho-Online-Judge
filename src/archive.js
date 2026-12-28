@@ -33,13 +33,14 @@ export function zipTable(data) {
     if(pos+46+nl+cl+xl>e) archiveError('ZIP 目录越界');
     const name=data.subarray(pos+46,pos+46+nl).toString('utf8').replaceAll('\\','/');
     if(path.posix.extname(name).toLowerCase()==='.zip') archiveError('不支持嵌套 ZIP 题包');
-    if(name) safeRelative(name);
+    const directory = name.endsWith('/');
+    if(name) safeRelative(directory ? name.slice(0, -1) : name);
     if((madeBy>>>8)===3 && ((attr>>>16)&0o170000)===0o120000) archiveError('题包内不允许链接');
     if(flags&1 || flags&64) archiveError('不支持加密 ZIP');
     if(![0,8].includes(method)) archiveError('不支持的 ZIP 压缩方式');
     total+=size; if(total>archiveLimits.unpacked) archiveError('题包解压后过大');
     if(size>archiveLimits.entry||csize>archiveLimits.packed) archiveError('单文件过大');
-    files.push({name,size,method,key:name.toLowerCase(),crc,csize,local});
+    files.push({name,size,method,key:name.toLowerCase(),crc,csize,local,directory});
     pos+=46+nl+cl+xl;
   }
   const names=files.map(f=>f.key);

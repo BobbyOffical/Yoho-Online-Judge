@@ -1,0 +1,364 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createApp } from '../src/server.js';
+import { zipEntries } from '../src/csp.js';
+
+function listen(server) {
+  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(`http://127.0.0.1:${server.address().port}`)));
+}
+function close(server) { return new Promise((resolve) => server.close(() => resolve())); }
+const enc = (s) => Buffer.from(s, 'utf8');
+
+function remoteBundle() {
+  return zipEntries([
+    ['1/', Buffer.alloc(0)],
+    ['1/problem.yaml', enc('pid: REM1\ntitle: 远程 A+B\ntag:\n  - io\n')],
+    ['1/problem_zh.md', enc('## 描述\n\n读取 a,b，输出 a+b。\n')],
+    ['1/testdata/config.yaml', enc('type: remote_judge\nsubType: ybtbas\ntarget: ybtbas/P1\ntime: 1s\nmemory: 64MB\n')],
+    ['2/', Buffer.alloc(0)],
+    ['2/problem.yaml', enc('title: "带\\_转义标题"\npid: REM2\n')],
+    ['2/problem_zh.md', enc('## 描述\n\n第二道远程题。\n')],
+    ['2/testdata/config.yaml', enc('type: remote_judge\nsubType: ybtbas\ntarget: ybtbas/P2\ntime: 1000ms\nmemory: 32MB\n')],
+  ]);
+}
+
+function makeClient(base) {
+  let cookie = '';
+  let csrf = '';
+  async function call(pathname, { method = 'GET', body, token, noSession = false } = {}) {
+    const headers = {};
+    if (!noSession && cookie) headers.Cookie = cookie;
+    if (csrf && method !== 'GET' && !noSession) headers['X-CSRF-Token'] = csrf;
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    if (token) headers.Authorization = 'Bearer ' + token;
+    const res = await fetch(base + pathname, { method, headers, body: body !== undefined ? JSON.stringify(body) : undefined });
+    const set = res.headers.get('set-cookie');
+    if (set) {
+      const m = /yoho_sid=([^;]*)/.exec(set);
+      if (m) cookie = m[1] ? 'yoho_sid=' + m[1] : '';
+    }
+    let data = null;
+    try { data = await res.json(); } catch {}
+    return { status: res.status, data, headers: res.headers };
+  }
+  async function raw(pathname) {
+    return fetch(base + pathname, { headers: cookie ? { Cookie: cookie } : {} });
+  }
+  return {
+    call, raw, getCookie: () => cookie,
+    setSession: (data) => { csrf = data.csrf; },
+  };
+}
+
+async function mockHydro() {
+  const token = 'mock-token';
+  const state = { submits: 0, polls: 0, lang: null, code: null };
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const raw = Buffer.concat(chunks).toString('utf8');
+    const u = new URL(req.url, 'http://localhost');
+    const hasCookie = (req.headers.cookie || '').includes('sid=s1');
+    const html = (body) => { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); res.end(`<html><head><meta name="csrf-token" content="${token}"></head><body>${body}</body></html>`); };
+    if (u.pathname === '/login' && req.method === 'GET') return html('<form method="post"><input name="uname"><input name="password"></form>');
+    if (u.pathname === '/login' && req.method === 'POST') {
+      const form = new URLSearchParams(raw);
+      if (form.get('uname') === 'bot' && form.get('password') === 'secret') {
+        res.writeHead(302, { 'Set-Cookie': 'sid=s1; Path=/; HttpOnly', Location: '/' }); res.end();
+      } else { res.writeHead(403, { 'Content-Type': 'application/json' }); res.end('{"error":"bad login"}'); }
+      return;
+    }
+    if (!hasCookie) { res.writeHead(401); res.end('login required'); return; }
+    if (u.pathname === '/d/ybtbas/p/P1' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ pdoc: { config: { langs: ['cc.cc17o2', 'py.py3'] } } }));
+      return;
+    }
+    if (u.pathname === '/d/ybtbas/p/P1/submit' && req.method === 'GET') return html('<select name="lang"><option value="cc.cc17o2">C++17</option></select>');
+    if (u.pathname === '/d/ybtbas/p/P1/submit' && req.method === 'POST') {
+      if (req.headers['x-csrf-token'] !== token) { res.writeHead(403); res.end('{"error":"csrf"}'); return; }
+      const form = new URLSearchParams(raw);
+      if (!form.get('code') || !form.get('lang')) { res.writeHead(400); res.end('{"error":"missing"}'); return; }
+      state.submits += 1; state.lang = form.get('lang'); state.code = form.get('code');
+      res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ rid: '42' }));
+      return;
+    }
+    if (u.pathname === '/d/ybtbas/record/42' && req.method === 'GET') {
+      state.polls += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (state.polls < 3) res.end(JSON.stringify({ rdoc: { status: 20, score: 0 } }));
+      else res.end(JSON.stringify({ rdoc: { status: 1, score: 100, compilerTexts: [] } }));
+      return;
+    }
+    res.writeHead(404); res.end('not found');
+  });
+  const base = await listen(server);
+  return { server, base, state };
+}
+
+test('Hydro 题包合集、UID 组题、远程提交轮询与结束后统一评测', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yoho-feature-'));
+  const hydro = await mockHydro();
+  const clock = { now: Date.parse('2026-12-28T10:00:00+08:00') };
+  const app = createApp({
+    dir: path.join(root, 'data'), env: {}, now: () => clock.now,
+    hydroPollMs: 5, hydroPollTimeoutMs: 2000, fetchImpl: (url, opts) => fetch(url, opts),
+  });
+  const server = http.createServer(app.handle);
+  const base = await listen(server);
+  const admin = makeClient(base);
+  try {
+    let r = await admin.call('/api/setup', { method: 'POST', body: { name: 'admin', password: 'correct-horse-battery' } });
+    assert.equal(r.status, 200); admin.setSession(r.data);
+
+    // 多题合集 + 远程题 + 目录条目 + YAML 转义标题
+    r = await admin.call('/api/problems/import', { method: 'POST', body: { archiveBase64: remoteBundle().toString('base64'), source: 'unit-test', license: 'test-only' } });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.equal(r.data.imported, 2);
+    assert.equal(r.data.skipped, 0);
+    assert.equal(r.data.problems.length, 2);
+    const remote = r.data.problems.find((p) => p.pid === 'REM1');
+    assert.ok(remote);
+    assert.equal(remote.type, 'remote_judge');
+    assert.deepEqual(remote.remote, { subType: 'ybtbas', target: 'ybtbas/P1' });
+    assert.equal(remote.needsJudge, false);
+    assert.equal(remote.casesCount, 0);
+    const escaped = r.data.problems.find((p) => p.pid === 'REM2');
+    assert.equal(escaped.title, '带_转义标题');
+
+    // 未配置 Hydro 时不能发布远程题
+    r = await admin.call(`/api/problems/${remote.id}/publish`, { method: 'POST', body: {} });
+    assert.equal(r.status, 409);
+
+    // 配置 Hydro（密码不回显）
+    r = await admin.call('/api/admin/hydro', { method: 'POST', body: { url: hydro.base, domain: 'ybtbas', username: 'bot', password: 'secret' } });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    r = await admin.call('/api/admin');
+    assert.equal(r.data.settings.hydro.hasPassword, true);
+    assert.equal(JSON.stringify(r.data).includes('secret'), false);
+
+    r = await admin.call(`/api/problems/${remote.id}/publish`, { method: 'POST', body: {} });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+
+    // 创建比赛必须输入题目 UID
+    r = await admin.call('/api/contests', { method: 'POST', body: { title: '缺 UID', format: 'icpc', start: clock.now + 1000, end: clock.now + 3600000, publish: true } });
+    assert.equal(r.status, 422);
+    r = await admin.call('/api/contests', { method: 'POST', body: { title: '坏 UID', format: 'icpc', start: clock.now + 1000, end: clock.now + 3600000, publish: true, problemUids: ['NOPE'] } });
+    assert.equal(r.status, 422);
+
+    r = await admin.call('/api/contests', { method: 'POST', body: {
+      title: '远程赛', format: 'icpc', start: clock.now - 60000, end: clock.now + 3600000,
+      publish: true, problemUids: ['REM1'], problemVisibility: 'contestants',
+    } });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    const contest = r.data;
+    assert.equal(contest.problemVisibility, 'contestants');
+    r = await admin.call('/api/contests/' + contest.id);
+    assert.equal(r.data.problems.length, 1);
+    assert.equal(r.data.problems[0].pid, 'REM1');
+
+    r = await admin.call(`/api/contests/${contest.id}/submit`, { method: 'POST', body: { problemId: remote.id, language: 'c++17', code: 'int main(){return 0;}' } });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    clock.now = contest.end + 1000;
+    r = await admin.call(`/api/contests/${contest.id}/judge`, { method: 'POST', body: {} });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.equal(hydro.state.submits, 1);
+    assert.equal(hydro.state.lang, 'cc.cc17o2');
+    assert.equal(hydro.state.code, 'int main(){return 0;}');
+    r = await admin.call('/api/contests/' + contest.id);
+    const sub = r.data.submissions[0];
+    assert.equal(sub.status, 'done', JSON.stringify(sub));
+    assert.equal(sub.verdict, 'accepted');
+    assert.equal(sub.score, 100);
+    assert.match(sub.message, /^$/);
+  } finally {
+    await close(server); await close(hydro.server); app.db.close(); fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('用户自建题目、附件下载、UID 组题与赛前/赛后可见性', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yoho-visibility-'));
+  const clock = { now: Date.parse('2026-12-28T10:00:00+08:00') };
+  const app = createApp({ dir: path.join(root, 'data'), env: {}, now: () => clock.now });
+  const server = http.createServer(app.handle);
+  const base = await listen(server);
+  const admin = makeClient(base), student = makeClient(base), other = makeClient(base);
+  try {
+    let r = await admin.call('/api/setup', { method: 'POST', body: { name: 'admin', password: 'correct-horse-battery' } });
+    admin.setSession(r.data);
+    for (const name of ['student', 'other']) {
+      r = await admin.call('/api/admin/users', { method: 'POST', body: { name, password: name + '-password-1', role: 'user' } });
+      assert.equal(r.status, 200);
+    }
+    r = await student.call('/api/login', { method: 'POST', body: { name: 'student', password: 'student-password-1' } });
+    assert.equal(r.status, 200); student.setSession(r.data);
+    const studentId = r.data.user.id;
+    r = await other.call('/api/login', { method: 'POST', body: { name: 'other', password: 'other-password-1' } });
+    assert.equal(r.status, 200); other.setSession(r.data);
+
+    // 普通用户自建带测试点的题目
+    r = await student.call('/api/problems', { method: 'POST', body: {
+      title: '学生自建 A+B', statement: '输入两个整数，输出它们的和。',
+      timeMs: 1000, memoryMb: 128, cases: [{ input: '1 2\n', output: '3\n' }, { input: '5 6\n', output: '11\n' }],
+      filename: 'sum',
+    } });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    const problem = r.data;
+    assert.equal(problem.status, 'draft');
+    assert.equal(problem.owner, studentId);
+    assert.equal(problem.casesCount, 2);
+    assert.equal(problem.fileIo, 'sum');
+    assert.match(problem.pid, /^U/);
+    r = await other.call('/api/problems/' + problem.id);
+    assert.equal(r.status, 404);
+    r = await other.call('/api/problems');
+    assert.equal(r.data.some((p) => p.id === problem.id), false);
+    r = await student.call('/api/problems');
+    assert.equal(r.data.some((p) => p.id === problem.id), true);
+
+    // 管理员发布
+    r = await admin.call(`/api/problems/${problem.id}/publish`, { method: 'POST', body: {} });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+
+    // 题目创建者上传附件，其他已登录用户下载
+    const attachmentName = '说明 文件.txt';
+    r = await student.call(`/api/problems/${problem.id}/attachments`, { method: 'POST', body: { name: attachmentName, contentBase64: Buffer.from('hello attachment').toString('base64') } });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    const attachment = r.data.attachment;
+    assert.equal(attachment.name, attachmentName);
+    r = await other.call(`/api/problems/${problem.id}`);
+    assert.equal(r.status, 200);
+    assert.equal(r.data.attachments[0].id, attachment.id);
+    const download = await other.raw(attachment.download);
+    assert.equal(download.status, 200);
+    assert.equal(await download.text(), 'hello attachment');
+    r = await other.call(`/api/problems/${problem.id}/testdata`, { method: 'POST', body: { cases: [{ input: '1 1\n', output: '2\n' }] } });
+    assert.equal(r.status, 403);
+    r = await student.call(`/api/problems/${problem.id}/testdata`, { method: 'POST', body: { cases: [{ input: '2 3\n', output: '5\n' }] } });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.equal(r.data.casesCount, 1);
+    assert.equal(r.data.fileIo, 'sum');
+
+    // 比赛结束前题目完全不可见（after_end）
+    clock.now = Date.parse('2026-12-28T10:10:00+08:00');
+    r = await admin.call('/api/contests', { method: 'POST', body: {
+      title: '赛后公开赛', format: 'icpc', start: clock.now + 60000, end: clock.now + 3600000,
+      publish: true, problemUids: [problem.pid], problemVisibility: 'after_end',
+    } });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    const hiddenContest = r.data;
+    for (const client of [student, other]) {
+      r = await client.call('/api/problems/' + problem.id);
+      assert.equal(r.status, 404);
+      r = await client.call('/api/problems');
+      assert.equal(r.data.some((p) => p.id === problem.id), false);
+      r = await client.call('/api/contests/' + hiddenContest.id);
+      assert.equal(r.status, 200);
+      assert.equal(r.data.problems.length, 0);
+      assert.equal(r.data.problemsHidden, true);
+    }
+    r = await admin.call('/api/contests/' + hiddenContest.id);
+    assert.equal(r.data.problems.length, 1);
+    assert.equal(r.data.problemsHidden, false);
+    const publicList = await (await fetch(base + '/api/public/problems')).json();
+    assert.equal(publicList.some((p) => p.id === problem.id), false);
+    const hiddenDownload = await other.raw(attachment.download);
+    assert.equal(hiddenDownload.status, 404);
+
+    // 比赛结束后重新可见，可下载附件
+    clock.now = hiddenContest.end + 1000;
+    r = await student.call('/api/problems/' + problem.id);
+    assert.equal(r.status, 200);
+    r = await student.call('/api/contests/' + hiddenContest.id);
+    assert.equal(r.data.problems.length, 1);
+    assert.equal((await other.raw(attachment.download)).status, 200);
+
+    // contestants 策略：非参赛者不可见，加入参赛名单后可见
+    clock.now = Date.parse('2026-12-28T12:00:00+08:00');
+    r = await admin.call('/api/contests', { method: 'POST', body: {
+      title: '仅参赛者可见赛', format: 'icpc', start: clock.now - 60000, end: clock.now + 3600000,
+      publish: true, problemUids: [problem.id], problemVisibility: 'contestants',
+    } });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    const participantContest = r.data;
+    for (const client of [student, other]) {
+      r = await client.call('/api/problems/' + problem.id);
+      assert.equal(r.status, 404);
+      r = await client.call('/api/contests/' + participantContest.id);
+      assert.equal(r.data.problems.length, 0);
+    }
+    r = await admin.call(`/api/contests/${participantContest.id}/entries`, { method: 'POST', body: { uid: studentId, examNo: 'S001' } });
+    assert.equal(r.status, 200);
+    r = await student.call('/api/problems/' + problem.id);
+    assert.equal(r.status, 200);
+    r = await student.call('/api/contests/' + participantContest.id);
+    assert.equal(r.data.problems.length, 1);
+    r = await other.call('/api/contests/' + participantContest.id);
+    assert.equal(r.data.problems.length, 0);
+
+    // 其他用户不能上传/删除附件
+    r = await other.call(`/api/problems/${problem.id}/attachments`, { method: 'POST', body: { name: 'x.txt', contentBase64: 'eA==' } });
+    assert.equal(r.status, 404); // 对被隐藏的比赛题先隐藏，未泄露上传权限
+  } finally {
+    await close(server); app.db.close(); fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('管理员仅可在授权确认后抓取洛谷题面；普通用户不能使用管理员抓取接口', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yoho-luogu-'));
+  const app = createApp({
+    dir: path.join(root, 'data'), env: {}, now: () => Date.parse('2026-12-28T10:00:00+08:00'),
+    luoguDelayMs: 0,
+    fetchImpl: async (url, opts) => {
+      if (String(url).startsWith('https://www.luogu.com.cn/')) {
+        return new Response(JSON.stringify({ status: 200, data: { problem: {
+          pid: 'P1001', name: 'A+B Problem',
+          contenu: {
+            background: '这是一道入门题。', description: '输入两个整数 a,b，输出 a+b。',
+            formatI: '一行两个整数。', formatO: '一个整数。', hint: '注意负数。',
+          },
+          samples: [['1 2', '3']], limits: { time: 1000, memory: 128 },
+          tags: [1], difficulty: 1,
+        } } }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return fetch(url, opts);
+    },
+  });
+  const server = http.createServer(app.handle);
+  const base = await listen(server);
+  const admin = makeClient(base), student = makeClient(base);
+  try {
+    let r = await admin.call('/api/setup', { method: 'POST', body: { name: 'admin', password: 'correct-horse-battery' } });
+    admin.setSession(r.data);
+    r = await admin.call('/api/admin/users', { method: 'POST', body: { name: 'student', password: 'student-password-1', role: 'user' } });
+    assert.equal(r.status, 200);
+    r = await student.call('/api/login', { method: 'POST', body: { name: 'student', password: 'student-password-1' } });
+    student.setSession(r.data);
+    r = await student.call('/api/admin/luogu/import', { method: 'POST', body: { uids: 'P1001', authorized: true, license: 'test' } });
+    assert.equal(r.status, 403);
+    r = await admin.call('/api/admin/luogu/import', { method: 'POST', body: { uids: 'P1001', authorized: false, license: 'test' } });
+    assert.equal(r.status, 422);
+    r = await admin.call('/api/admin/luogu/import', { method: 'POST', body: { uids: 'P1001', authorized: true, license: '仅个人学习引用' } });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.equal(r.data.imported, 1);
+    const p = r.data.problems[0];
+    assert.equal(p.pid, 'P1001');
+    assert.equal(p.type, 'remote_judge');
+    assert.equal(p.status, 'draft');
+    assert.deepEqual(p.remote, { subType: 'luogu', target: 'luogu/P1001' });
+    assert.match(p.source, /www\.luogu\.com\.cn\/problem\/P1001/);
+    assert.match(p.license, /个人学习/);
+    r = await admin.call('/api/problems/' + p.id);
+    assert.match(r.data.statement, /## 题目描述/);
+    assert.match(r.data.statement, /## 输入格式/);
+    assert.match(r.data.statement, /样例/);
+    assert.equal(r.data.timeMs, 1000);
+    assert.equal(r.data.memoryMb, 128);
+  } finally {
+    await close(server); app.db.close(); fs.rmSync(root, { recursive: true, force: true });
+  }
+});

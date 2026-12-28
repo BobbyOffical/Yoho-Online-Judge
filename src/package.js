@@ -2,11 +2,30 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { safeRelative,archiveError,packageFiles } from './archive.js';
 
+/** Locate every Hydro problem directory in a bundle. A bundle may contain hundreds of problems. */
+export function findPackageRoots(dir, depth = 0) {
+  if (fs.existsSync(path.join(dir, 'problem.yaml'))) return [dir];
+  if (depth > 2) return [];
+  const dirs = fs.readdirSync(dir, { withFileTypes: true }).filter((x) => x.isDirectory() && !x.isSymbolicLink());
+  const roots = [];
+  for (const x of dirs) {
+    const full = path.join(dir, x.name);
+    if (fs.existsSync(path.join(full, 'problem.yaml'))) roots.push(full);
+  }
+  if (roots.length) return roots;
+  if (dirs.length === 1) return findPackageRoots(path.join(dir, dirs[0].name), depth + 1);
+  return [];
+}
+
 // Strict YAML subset for Hydro manifests: maps, sequences, lists of records, inline JSON YAML nodes.
 function readScalar(v) {
   v=v.trim();if(v===''||v==='null'||v==='~')return null;if(v==='true')return true;if(v==='false')return false;
   if(/^-?\d+(\.\d+)?$/.test(v))return Number(v);
-  if(v.startsWith('"')){try{return JSON.parse(v);}catch{archiveError('双引号 YAML 字符串错误');}}
+  if(v.startsWith('"')){try{return JSON.parse(v);}catch{
+    if(!v.endsWith('"')||v.length<2)archiveError('双引号 YAML 字符串未闭合');
+    // Hydro bundles occasionally contain YAML-escaped punctuation such as \_ that JSON rejects.
+    return v.slice(1,-1).replace(/\\(["\\/])/g,'$1').replace(/\\_/g,'_').replace(/\\([^"\\/bfnrtu])/g,'$1');
+  }}
   if(v.startsWith("'")){if(!v.endsWith("'"))archiveError('单引号 YAML 字符串未闭合');return v.slice(1,-1).replaceAll("''", "'");}
   if(/^[\[{]/.test(v)){try{return JSON.parse(v);}catch{archiveError('内联 YAML 须为 JSON 格式');}}
   if(/[#](?=\s|$)/.test(v))v=v.replace(/\s+#.*$/,'');
@@ -60,8 +79,16 @@ export function readPackage(dir) {
   const test=path.join(root,'testdata');if(!fs.existsSync(test)||!fs.lstatSync(test).isDirectory())archiveError('缺少 testdata 目录');
   const files=fs.readdirSync(test,{withFileTypes:true}).filter(x=>x.isFile()).map(x=>x.name);
   const cfg=files.includes('config.yaml')?yaml(fs.readFileSync(path.join(test,'config.yaml'),'utf8')):{};
-  const type=cfg.type||'default';if(!['default','interactive','objective'].includes(type))archiveError('不支持的 Hydro 题型 '+type);
+  const type=cfg.type||'default';if(!['default','remote_judge','interactive','objective'].includes(type))archiveError('不支持的 Hydro 题型 '+type);
   const spec={type,filename:cfg.filename??null,timeMs:duration(cfg.time,1000),memoryMb:memory(cfg.memory,256),checkerType:cfg.checker_type||'default',checker:cfg.checker||null,interactor:cfg.interactor||null,cases:[],subtasks:[],userExtra:cfg.user_extra_files||[],judgeExtra:cfg.judge_extra_files||[],raw:cfg,root:path.relative(dir,root).split(path.sep).join('/')};
+  if (type === 'remote_judge') {
+    const subType = typeof cfg.subType === 'string' ? cfg.subType.trim() : '';
+    const target = typeof cfg.target === 'string' ? cfg.target.trim() : '';
+    if (!/^[A-Za-z0-9_-]{1,32}$/.test(subType)) archiveError('remote_judge 缺少合法的 subType');
+    if (!/^[A-Za-z0-9_.-]{1,80}(?:\/[A-Za-z0-9_.-]{1,80})?$/.test(target)) archiveError('remote_judge 缺少合法的 target');
+    spec.remote = { subType, target };
+    return {pid:typeof y.pid==='string'?y.pid:null,title:y.title,tags:y.tag??[],statement:fs.readFileSync(path.join(root,statements.find(x=>x.includes('zh'))??statements[0]),'utf8'),spec,root:path.dirname(test),supported:true};
+  }
   if(spec.filename!=null&&(typeof spec.filename!=='string'||!/^[a-zA-Z0-9_]+$/.test(spec.filename)))archiveError('filename 仅允许 ASCII 字母下划线数字');
   for(const f of [spec.checker,spec.interactor,...spec.userExtra,...spec.judgeExtra].filter(Boolean))if(!safeAttached(f)||!fs.existsSync(path.resolve(test,f)))archiveError('缺少附加评测文件 '+f);
   if(spec.checkerType!=='default'&&!spec.checker)archiveError('自定义比较器没有 checker');
