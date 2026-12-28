@@ -135,7 +135,7 @@ export async function grade({ language, code, packageBase64, ioMode = 'default' 
       const input = fs.readFileSync(path.join(testDir, c.input));
       const args = lang.run.slice();
       // File IO conventions: filename given in config.yaml; program reads/writes in current directory.
-      const copyIn = { [lang.target]: { fileId: exeId }, stdin: { content: input.toString('utf8') } };
+      const copyIn = { [lang.target]: { fileId: exeId } };
       const outputs = ['stdout'];
       if (fileIo) {
         copyIn[fileIo + '.in'] = { content: input.toString('utf8') };
@@ -145,12 +145,19 @@ export async function grade({ language, code, packageBase64, ioMode = 'default' 
         const p = path.join(testDir, extra);
         if (fs.existsSync(p)) copyIn[extra] = { content: fs.readFileSync(p, 'utf8') };
       }
+      // go-judge's files array is [stdin, stdout, stderr]. The first entry is
+      // the actual stdin stream; putting a Collector there leaves stdin empty.
+      const files = [
+        fileIo ? { content: '' } : { content: input.toString('utf8') },
+        { name: 'stdout', max: 32 * 1024 * 1024 },
+        { name: 'stderr', max: 1024 * 1024 },
+      ];
       let run;
       try {
         run = await post({
           requestId: 'case-' + c.id,
           cmd: [{
-            args, copyIn, files: [{ name: 'stdout', max: 32 * 1024 * 1024 }, { name: 'stderr', max: 1024 * 1024 }],
+            args, copyIn, files,
             copyOutCached: outputs, copyOutMax: 32 * 1024 * 1024,
             env: RUN_ENV,
             cpuLimit: Math.ceil(timeMs * lang.timeRate) * 1000000, realCpuLimit: Math.ceil(timeMs * lang.timeRate) * 1000000,
