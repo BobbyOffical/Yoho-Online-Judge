@@ -7,6 +7,37 @@ export function validLuoguUid(uid) {
   return typeof uid === 'string' && /^[A-Za-z][A-Za-z0-9_-]{1,19}$/.test(uid);
 }
 
+/** Expand comma/space separated problem IDs and inclusive ranges such as P1001-P1010 or 1001-1010. */
+export function expandLuoguUids(input, max = 99) {
+  const pieces = (Array.isArray(input) ? input : [input])
+    .flatMap((value) => String(value ?? '').split(/[\s,，;；]+/)).map((value) => value.trim()).filter(Boolean);
+  const out = [];
+  const seen = new Set();
+  for (const piece of pieces) {
+    const range = /^([A-Za-z]*)(\d+)\s*-\s*([A-Za-z]*)(\d+)$/.exec(piece);
+    if (range) {
+      const prefixA = (range[1] || range[3] || 'P').toUpperCase();
+      const prefixB = (range[3] || range[1] || 'P').toUpperCase();
+      if (prefixA !== prefixB) throw new Error('422: 洛谷题号范围的起止前缀不一致');
+      const start = Number(range[2]);
+      const end = Number(range[4]);
+      if (!Number.isInteger(start) || !Number.isInteger(end) || start > end) throw new Error('422: 洛谷题号范围无效');
+      if (end - start + 1 > max) throw new Error(`422: 一次最多导入 ${max} 道洛谷题（范围内包含 ${end - start + 1} 道）`);
+      for (let n = start; n <= end; n++) {
+        const uid = `${prefixA}${n}`;
+        if (!validLuoguUid(uid)) throw new Error('422: 洛谷题号格式无效：' + uid);
+        if (!seen.has(uid)) { seen.add(uid); out.push(uid); }
+      }
+    } else {
+      if (!validLuoguUid(piece)) throw new Error('422: 洛谷题号格式无效（例如 P1001 或 P1001-P1010）');
+      if (!seen.has(piece)) { seen.add(piece); out.push(piece); }
+    }
+    if (out.length > max) throw new Error(`422: 一次最多导入 ${max} 道洛谷题`);
+  }
+  if (!out.length) throw new Error('422: 请输入洛谷题号或范围（例如 P1001-P1005）');
+  return out;
+}
+
 function stripTag(html) {
   return String(html || '').replace(/<[^>]+>/g, '').trim();
 }
@@ -162,7 +193,8 @@ export function luoguDraftProblem(lp, license) {
     statement: lp.statement,
     tags: lp.tags,
     spec: {
-      type: 'remote_judge', remote: { subType: 'luogu', target: `luogu/${lp.uid}` },
+      // Luogu statements are judged locally; AI generates test data. No remote judge.
+      type: 'default',
       filename: null, timeMs: lp.timeMs, memoryMb: lp.memoryMb,
       checkerType: 'default', cases: [], subtasks: [],
       samples: lp.samples, sourceUrl: lp.url,

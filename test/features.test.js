@@ -7,6 +7,7 @@ import path from 'node:path';
 import { createApp } from '../src/server.js';
 import { zipEntries } from '../src/csp.js';
 import { renderMarkdown } from '../web/markdown.js';
+import { expandLuoguUids } from '../src/luogu.js';
 
 function listen(server) {
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(`http://127.0.0.1:${server.address().port}`)));
@@ -312,15 +313,25 @@ test('用户自建题目、附件下载、UID 组题与赛前/赛后可见性', 
   }
 });
 
-test('管理员仅可在授权确认后抓取洛谷题面；普通用户不能使用管理员抓取接口', async () => {
+test('洛谷题支持题号范围批量导入、AI 本地生成测试数据，且普通用户可导入', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yoho-luogu-'));
+  const aiServer = http.createServer(async (req, res) => {
+    for await (const _ of req) { /* consume */ }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({
+      cases: [{ input: '1 2\n', output: '3\n' }, { input: '5 6\n', output: '11\n' }],
+      notes: 'mock AI',
+    }) } }] }));
+  });
+  const aiBase = await listen(aiServer);
   const app = createApp({
     dir: path.join(root, 'data'), env: {}, now: () => Date.parse('2026-12-28T10:00:00+08:00'),
     luoguDelayMs: 0,
     fetchImpl: async (url, opts) => {
       if (String(url).startsWith('https://www.luogu.com.cn/')) {
+        const uid = decodeURIComponent(new URL(String(url)).pathname.split('/').pop());
         return new Response(JSON.stringify({ status: 200, data: { problem: {
-          pid: 'P1001', name: 'A+B Problem',
+          pid: uid, name: `题目 ${uid}`,
           contenu: {
             background: '这是一道入门题。', description: '输入两个整数 a,b，输出 a+b。',
             formatI: '一行两个整数。', formatO: '一个整数。', hint: '注意负数。',
@@ -336,24 +347,37 @@ test('管理员仅可在授权确认后抓取洛谷题面；普通用户不能�
   const base = await listen(server);
   const admin = makeClient(base), student = makeClient(base);
   try {
+    assert.deepEqual(expandLuoguUids('1001-1003'), ['P1001', 'P1002', 'P1003']);
+    assert.deepEqual(expandLuoguUids('P1-P2,P4'), ['P1', 'P2', 'P4']);
+    assert.equal(expandLuoguUids('P1-P99').length, 99);
+    assert.throws(() => expandLuoguUids('P1-P100'), /最多导入 99/);
+    assert.throws(() => expandLuoguUids('P20-P10'), /范围无效/);
     let r = await admin.call('/api/setup', { method: 'POST', body: { name: 'admin', password: 'correct-horse-battery' } });
     admin.setSession(r.data);
     r = await admin.call('/api/admin/users', { method: 'POST', body: { name: 'student', password: 'student-password-1', role: 'user' } });
     assert.equal(r.status, 200);
     r = await student.call('/api/login', { method: 'POST', body: { name: 'student', password: 'student-password-1' } });
     student.setSession(r.data);
+    const studentId = r.data.user.id;
+    r = await admin.call('/api/admin/ai', { method: 'POST', body: { endpoint: aiBase + '/v1', model: 'mock-model', apiKey: 'test-key' } });
+    assert.equal(r.status, 200);
     r = await student.call('/api/admin/luogu/import', { method: 'POST', body: { uids: 'P1001', authorized: true, license: 'test' } });
     assert.equal(r.status, 403);
     r = await admin.call('/api/admin/luogu/import', { method: 'POST', body: { uids: 'P1001', authorized: false, license: 'test' } });
     assert.equal(r.status, 422);
-    r = await admin.call('/api/admin/luogu/import', { method: 'POST', body: { uids: 'P1001', authorized: true, license: '仅个人学习引用' } });
+    r = await admin.call('/api/admin/luogu/import', { method: 'POST', body: { uids: 'P1001-P1002', authorized: true, license: '仅个人学习引用' } });
     assert.equal(r.status, 200, JSON.stringify(r.data));
-    assert.equal(r.data.imported, 1);
+    assert.equal(r.data.imported, 2);
+    assert.equal(r.data.aiConfigured, true);
+    assert.equal(r.data.aiErrors.length, 0);
     const p = r.data.problems[0];
     assert.equal(p.pid, 'P1001');
-    assert.equal(p.type, 'remote_judge');
+    assert.equal(p.type, 'default');
     assert.equal(p.status, 'draft');
-    assert.deepEqual(p.remote, { subType: 'luogu', target: 'luogu/P1001' });
+    assert.equal(p.remote, null);
+    assert.equal(p.casesCount, 2);
+    assert.equal(p.aiTests, true);
+    assert.equal(p.filename, undefined);
     assert.match(p.source, /www\.luogu\.com\.cn\/problem\/P1001/);
     assert.match(p.license, /个人学习/);
     r = await admin.call('/api/problems/' + p.id);
@@ -362,8 +386,16 @@ test('管理员仅可在授权确认后抓取洛谷题面；普通用户不能�
     assert.match(r.data.statement, /样例/);
     assert.equal(r.data.timeMs, 1000);
     assert.equal(r.data.memoryMb, 128);
+    assert.equal(r.data.fileIo, null);
+    // 普通用户也可以导入范围，归属自己；一次最多 99 道。
+    r = await student.call('/api/luogu/import', { method: 'POST', body: { uids: '1003-1004', authorized: true, license: '个人学习引用' } });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.equal(r.data.imported, 2);
+    assert.ok(r.data.problems.every((x) => x.owner === studentId && x.type === 'default' && x.aiTests === true));
+    r = await student.call('/api/luogu/import', { method: 'POST', body: { uids: '1005-1104', authorized: true, license: '个人学习引用' } });
+    assert.equal(r.status, 422);
   } finally {
-    await close(server); app.db.close(); fs.rmSync(root, { recursive: true, force: true });
+    await close(server); await close(aiServer); app.db.close(); fs.rmSync(root, { recursive: true, force: true });
   }
 });
 

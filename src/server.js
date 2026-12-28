@@ -18,7 +18,7 @@ import { aiConfigured, callModel, planMessages, explainMessages, problemMessages
 import { judgeConfigured, requestJudge, VERDICTS } from './judge.js';
 import { exampleFor, checkers } from './examples.js';
 import { hydroConfigured, requestHydroJudge } from './hydro.js';
-import { validLuoguUid, fetchLuoguProblem, luoguDraftProblem } from './luogu.js';
+import { validLuoguUid, expandLuoguUids, fetchLuoguProblem, luoguDraftProblem } from './luogu.js';
 import { zipEntries } from './csp.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -646,6 +646,87 @@ export function createApp(options = {}) {
       entries.push([`testdata/${i + 1}.out`, enc(c.output)]);
     });
     return zipEntries(entries);
+  }
+
+  function saveGeneratedTestdata(p, cases, notes = '') {
+    const spec = decodeJson(p.spec);
+    const tempDir = path.join(dataDir, 'packages', p.id + '-unpack');
+    fs.rmSync(tempDir, { recursive: true, force: true });
+    fs.mkdirSync(tempDir, { recursive: true, mode: 0o700 });
+    const zipPath = path.join(dataDir, 'packages', p.id + '.zip');
+    try {
+      const archive = makeManualProblemZip({
+        pid: p.pid, title: p.title, statement: p.statement,
+        timeMs: spec.timeMs, memoryMb: spec.memoryMb, filename: spec.filename, cases,
+      });
+      fs.writeFileSync(zipPath, archive, { mode: 0o600 });
+      unpack(zipPath, tempDir);
+      const pkg = readPackage(tempDir);
+      pkg.spec.samples = spec.samples || [];
+      pkg.spec.sourceUrl = spec.sourceUrl || null;
+      pkg.spec.aiGeneratedTests = true;
+      pkg.spec.aiTestNotes = String(notes || '').slice(0, 2000);
+      db.prepare('UPDATE problems SET spec=?, package_path=? WHERE id=?').run(json(pkg.spec), zipPath, p.id);
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+    return db.prepare('SELECT * FROM problems WHERE id=?').get(p.id);
+  }
+
+  async function importLuoguBatch(operator, body) {
+    const settings = getSettings();
+    const uids = expandLuoguUids(body.uids ?? body.uid);
+    if (body.authorized !== true) fail(422, '请先确认你已获得题面再使用授权（或仅作个人学习引用）');
+    const license = String(body.license || '').trim().slice(0, 160);
+    if (!license) fail(422, '请填写授权/许可说明，拒绝将未授权题面作为原创题处理');
+    const imported = [];
+    const errors = [];
+    const aiErrors = [];
+    const delayMs = options.luoguDelayMs ?? 600;
+    for (let i = 0; i < uids.length; i++) {
+      const uidValue = uids[i];
+      try {
+        if (i > 0 && delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
+        const lp = await fetchLuoguProblem(uidValue, { fetchImpl: options.fetchImpl || fetch });
+        if (db.prepare('SELECT 1 FROM problems WHERE pid=?').get(lp.uid)) fail(409, `题目 UID ${lp.uid} 已存在`);
+        const id = createImportId();
+        const item = insertParsedProblem(luoguDraftProblem(lp, license), {
+          id, pid: lp.uid, packagePath: null,
+          source: `洛谷题面 ${lp.uid} · ${lp.url}`, license, ownerId: operator.id,
+        });
+        audit(db, operator.id, 'problem.luogu.import', { problemId: id, uid: lp.uid, source: lp.url, license });
+        if (aiConfigured(settings)) {
+          try {
+            const data = await callModel(settings, testdataMessages({
+              statement: lp.statement, solution: '',
+              timeMs: lp.timeMs, memoryMb: lp.memoryMb, filename: null,
+            }), { timeoutMs: 60000 });
+            if (!data || !Array.isArray(data.cases) || !data.cases.length) fail(502, 'AI 没有返回测试点');
+            if (data.cases.length > 30) fail(502, 'AI 返回的测试点过多（最多 30 个）');
+            const cases = data.cases.map((c, index) => {
+              if (!c || typeof c.input !== 'string' || typeof c.output !== 'string') fail(502, `AI 第 ${index + 1} 个测试点格式无效`);
+              if (Buffer.byteLength(c.input) + Buffer.byteLength(c.output) > 64 * 1024) fail(502, `AI 第 ${index + 1} 个测试点过大`);
+              return { input: c.input, output: c.output };
+            });
+            const updated = saveGeneratedTestdata(problemRow(id), cases, data.notes);
+            audit(db, operator.id, 'problem.testdata.ai_generate', { problemId: id, cases: cases.length, trigger: 'luogu_import' });
+            imported.push(problemPublic(updated, true, false));
+          } catch (e) {
+            aiErrors.push({ uid: lp.uid, error: e.message });
+            imported.push(item);
+          }
+        } else {
+          imported.push(item);
+        }
+      } catch (e) {
+        errors.push({ uid: uidValue, error: e.message });
+      }
+    }
+    if (!imported.length && errors.length) throw new Error(errors[0].error);
+    return {
+      imported: imported.length, problems: imported, skipped: errors.length, errors,
+      aiConfigured: aiConfigured(settings), aiErrors,
+    };
   }
 
   function createContest(contest, ownerId) {
@@ -1620,6 +1701,10 @@ export function createApp(options = {}) {
       };
     }
 
+    if (method === 'POST' && pathname === '/api/luogu/import') {
+      return await importLuoguBatch(user, await readJson(req, 1024 * 1024));
+    }
+
     // ---------- admin ----------
     if (pathname.startsWith('/api/admin')) {
       if (!isAdmin) fail(403, '需要管理员权限');
@@ -1699,38 +1784,7 @@ export function createApp(options = {}) {
         return { ok: true };
       }
       if (method === 'POST' && pathname === '/api/admin/luogu/import') {
-        const body = await readJson(req, 1024 * 1024);
-        const raw = Array.isArray(body.uids) ? body.uids : String(body.uids ?? body.uid ?? '').split(/[\s,，;；]+/).filter(Boolean);
-        const uids = [...new Set(raw.map((x) => String(x).trim()).filter(Boolean))];
-        if (!uids.length) fail(422, '请输入洛谷题号（例如 P1001）');
-        if (uids.length > 20) fail(422, '一次最多抓取 20 道题');
-        if (body.authorized !== true) fail(422, '请先确认你已获得题面再使用授权（或仅作个人学习引用）');
-        const license = String(body.license || '').trim().slice(0, 160);
-        if (!license) fail(422, '请填写授权/许可说明，拒绝将未授权题面作为原创题处理');
-        const imported = [];
-        const errors = [];
-        const delayMs = options.luoguDelayMs ?? 1500;
-        for (let i = 0; i < uids.length; i++) {
-          const uidValue = uids[i];
-          try {
-            if (!validLuoguUid(uidValue)) fail(422, '洛谷题号格式无效（例如 P1001）');
-            if (i > 0 && delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
-            const lp = await fetchLuoguProblem(uidValue, { fetchImpl: options.fetchImpl || fetch });
-            if (db.prepare('SELECT 1 FROM problems WHERE pid=?').get(lp.uid)) fail(409, `题目 UID ${lp.uid} 已存在`);
-            const id = createImportId();
-            const pkg = luoguDraftProblem(lp, license);
-            const item = insertParsedProblem(pkg, {
-              id, pid: lp.uid, packagePath: null,
-              source: `洛谷题面 ${uidValue} · ${lp.url}`, license, ownerId: user.id,
-            });
-            audit(db, user.id, 'problem.luogu.import', { problemId: id, uid: lp.uid, source: lp.url, license });
-            imported.push(item);
-          } catch (e) {
-            errors.push({ uid: uidValue, error: e.message });
-          }
-        }
-        if (!imported.length && errors.length) throw new Error(errors[0].error);
-        return { imported: imported.length, problems: imported, skipped: errors.length, errors };
+        return await importLuoguBatch(user, await readJson(req, 1024 * 1024));
       }
       if (method === 'POST' && pathname === '/api/admin/agent') {
         const body = await readJson(req);
