@@ -332,6 +332,7 @@ async function renderProblems() {
   const box = el('section');
   const actions = el('div', { class: 'actions' });
   actions.appendChild(button('＋ 创建题目', problemDialog));
+  actions.appendChild(button('＋ 创建客观题', objectiveDialog));
   actions.appendChild(button('导入洛谷题目', luoguDialog));
   if (state.user.role === 'admin') {
     actions.appendChild(button('导入 Hydro ZIP', importDialog));
@@ -348,12 +349,13 @@ async function renderProblems() {
       el('div', { class: 'actions' },
         pill(p.status === 'published' ? '已发布' : '草稿', p.status === 'published' ? 'ready' : 'warn'),
         p.aiDraft ? pill('AI 草稿', 'warn') : null,
+        p.type === 'objective' ? pill('客观题', 'ready') : null,
         p.type === 'remote_judge' ? pill('Hydro 远程评测', 'warn') : null,
         p.needsJudge && p.type !== 'remote_judge' ? pill('缺测试数据', 'error') : null));
     const meta = el('div', { class: 'actions', style: 'margin-top:10px' },
-      pill(p.fileIo ? `文件 IO：${p.fileIo}.in / ${p.fileIo}.out` : '标准 IO'),
-      pill(`${p.timeMs} ms / ${p.memoryMb} MiB`),
-      pill(p.type === 'remote_judge' ? (p.remote?.target || '远程目标未设置') : `${p.casesCount} 个测试点`),
+      p.type === 'objective' ? pill('单选题') : pill(p.fileIo ? `文件 IO：${p.fileIo}.in / ${p.fileIo}.out` : '标准 IO'),
+      p.type === 'objective' ? null : pill(`${p.timeMs} ms / ${p.memoryMb} MiB`),
+      p.type === 'objective' ? pill(`${p.options?.length || 0} 个选项`) : pill(p.type === 'remote_judge' ? (p.remote?.target || '远程目标未设置') : `${p.casesCount} 个测试点`),
       ...p.concepts.map((c) => pill(c.name)));
     grid.appendChild(card(head, meta));
   }
@@ -459,6 +461,33 @@ function luoguDialog() {
     submit));
 }
 
+function objectiveDialog() {
+  const title = input({ placeholder: '例如：GESP 二级 运算符优先级单选题' });
+  const statement = textarea({ rows: 8, placeholder: '输入客观题题面（支持 Markdown/文本）' });
+  const letters = ['A', 'B', 'C', 'D'];
+  const optionInputs = letters.map((key) => input({ placeholder: `选项 ${key}` }));
+  const answer = select(letters.map((key) => [key, key]), 'A');
+  const explanation = textarea({ rows: 4, placeholder: '可选：提交后向用户展示的解析' });
+  const submit = button('保存客观题草稿', async () => {
+    try {
+      if (title.value.trim().length < 2) throw new Error('请填写题目名称');
+      if (!statement.value.trim()) throw new Error('请填写题面');
+      if (optionInputs.some((node) => !node.value.trim())) throw new Error('请填写 A-D 四个选项');
+      const p = await api('/api/problems', { method: 'POST', body: {
+        type: 'objective', title: title.value.trim(), statement: statement.value.trim(),
+        options: letters.map((key, index) => ({ key, text: optionInputs[index].value.trim() })),
+        answer: answer.value, explanation: explanation.value.trim(),
+      } });
+      closeModal(); toast(`客观题草稿已创建：${p.pid}，发布后可用`); location.hash = '#/problem/' + p.id; route();
+    } catch (e) { handleError(e); }
+  });
+  openModal('创建客观题（GESP 单选题）', el('div', {},
+    notice('题目先保存为草稿，由管理员审核并发布后，其他用户才能看到和作答。答案只在服务端校验，提交后显示解析。'),
+    field('题目名称', title), field('题面', statement),
+    ...letters.map((key, index) => field(`选项 ${key}`, optionInputs[index])),
+    field('正确答案', answer), field('解析（可选）', explanation), submit));
+}
+
 function testdataDialog(p) {
   const casesBox = el('div', { class: 'stack' });
   const caseRows = [];
@@ -558,10 +587,12 @@ async function renderProblem(id) {
   main.appendChild(attachments);
   const side = el('div', { class: 'stack' });
   const meta = softCard(el('h3', {}, '评测信息'),
-    p.type === 'remote_judge'
+    p.type === 'objective'
+      ? el('p', {}, `客观题（单选题） · ${p.options?.length || 0} 个选项`)
+      : p.type === 'remote_judge'
       ? el('p', {}, `远程目标：${p.remote?.subType || '?'} / ${p.remote?.target || '?'}`)
       : el('p', {}, p.fileIo ? `题库练习：标准 IO；CSP 比赛：${p.fileIo}.in / ${p.fileIo}.out` : '标准 IO'),
-    el('p', { class: 'small muted' }, `${p.timeMs} ms / ${p.memoryMb} MiB · ${p.type === 'remote_judge' ? '远程评测' : p.casesCount + ' 个测试点'}`),
+    p.type === 'objective' ? null : el('p', { class: 'small muted' }, `${p.timeMs} ms / ${p.memoryMb} MiB · ${p.type === 'remote_judge' ? '远程评测' : p.casesCount + ' 个测试点'}`),
     ...p.subtasks.map((s) => el('p', { class: 'small' }, `子任务 ${s.points} 分 · ${s.type} · ${s.cases} 点 · ${s.timeMs} ms / ${s.memoryMb} MiB`)));
   side.appendChild(meta);
   if (state.user.role === 'admin') {
@@ -570,7 +601,7 @@ async function renderProblem(id) {
       try { await api(`/api/problems/${p.id}/publish`, { method: 'POST', body: {} }); toast('题目已发布'); route(); } catch (e) { handleError(e); }
     }));
     else admin.appendChild(pill('已发布', 'ready'));
-    if (p.type !== 'remote_judge') {
+    if (p.type === 'default') {
       admin.appendChild(button('更新测试点', () => testdataDialog(p), 'btn ghost mini'));
       admin.appendChild(button('AI 生成测试数据', () => generateTestsDialog(p), 'btn ghost mini'));
     }
@@ -601,7 +632,7 @@ async function renderProblem(id) {
     side.appendChild(admin);
   } else {
     if (p.status !== 'published') side.appendChild(notice('这是你的题目草稿，管理员发布后其他用户才能看到。', 'warn'));
-    if (canManage && p.type !== 'remote_judge') {
+    if (canManage && p.type === 'default') {
       side.appendChild(button('更新测试点', () => testdataDialog(p), 'btn ghost mini'));
       side.appendChild(button('AI 生成测试数据', () => generateTestsDialog(p), 'btn ghost mini'));
     }
@@ -610,7 +641,41 @@ async function renderProblem(id) {
   side.appendChild(button('返回题库', () => { location.hash = '#/problems'; }, 'btn ghost'));
   grid.append(main, side);
   box.appendChild(grid);
-  if (p.status === 'published' || canManage) {
+  if ((p.status === 'published' || canManage) && p.type === 'objective') {
+    const solve = card(el('h2', {}, '在线做题 · 单选题'), el('p', { class: 'small muted' }, '选择你认为正确的选项后提交，系统立即判分。'));
+    const form = el('form', { class: 'stack' });
+    for (const option of p.options || []) {
+      const radio = input({ type: 'radio', name: 'answer', value: option.key });
+      form.appendChild(el('label', { class: 'field inline' }, radio, `${option.key}. ${option.text}`));
+    }
+    const resultBox = el('div', { class: 'result-box' });
+    const historyBox = el('div', { class: 'stack' });
+    const renderObjectiveHistory = () => {
+      if (!mySubmissions.length) { historyBox.replaceChildren(el('p', { class: 'small muted' }, '还没有练习提交。')); return; }
+      historyBox.replaceChildren(...mySubmissions.slice(0, 10).map((s) => el('div', { class: 'list-item' },
+        el('strong', {}, `${fmt(s.submittedAt)} · 选择 ${s.code} · ${s.status === 'done' ? s.verdict + ' · ' + s.score + ' 分' : s.status}`),
+        s.message ? el('pre', { class: 'md' }, s.message) : null)));
+    };
+    renderObjectiveHistory();
+    const submitBtn = button('提交答案', async () => {
+      try {
+        const chosen = form.querySelector('input[name="answer"]:checked')?.value;
+        if (!chosen) throw new Error('请选择一个选项');
+        submitBtn.disabled = true;
+        resultBox.replaceChildren(notice('正在判分…'));
+        const r = await api(`/api/problems/${p.id}/submit`, { method: 'POST', body: { answer: chosen } });
+        resultBox.replaceChildren(submissionResultNode(r));
+        toast(r.verdict === 'accepted' ? '回答正确！' : '回答错误', r.verdict !== 'accepted');
+        mySubmissions = await api(`/api/problems/${p.id}/submissions`);
+        renderObjectiveHistory();
+      } catch (e) {
+        resultBox.replaceChildren(notice(e.message, 'error'));
+      } finally { submitBtn.disabled = false; }
+    }, 'btn');
+    form.appendChild(submitBtn);
+    solve.append(form, resultBox, el('h3', { style: 'margin-top:18px' }, '最近提交'), historyBox);
+    box.appendChild(solve);
+  } else if (p.status === 'published' || canManage) {
     const solve = card(el('h2', {}, '在线做题'), el('p', { class: 'small muted' }, p.type === 'remote_judge'
       ? '提交会发送到已配置的 Hydro 远程评测，由远端返回结果。'
       : '提交会在独立的隔离评测服务中编译运行，不会在网页进程执行代码。'));
@@ -826,21 +891,47 @@ async function renderContest(id) {
     const problemSel = select(c.problems.map((p) => [p.id, `${p.pid} · ${p.title}`]), c.problems[0].id);
     const lang = select([['c++17', 'C++17'], ['c++14', 'C++14'], ['python3', 'Python 3']], 'c++17');
     const mode = select([['points', 'points（测试点分数）'], ['full', 'full（仅整题 AC）']], 'full');
+    const langField = field('语言', lang);
+    const modeField = field('IOI 模式', mode);
+    const answerSelect = select([], '');
+    const answerField = field('选择答案', answerSelect);
+    answerField.hidden = true;
     const code = textarea({ rows: 12, placeholder: '// 在这里写代码，Ctrl+Enter 提交' });
     const editorHost = el('div', { class: 'editor-shell' }, code);
-    const box2 = el('div', { class: 'form-row' }, field('题目', problemSel), field('语言', lang));
+    const box2 = el('div', { class: 'form-row' }, field('题目', problemSel), langField);
     const submitBtn = button('提交', async () => {
         try {
-          await api(`/api/contests/${c.id}/submit`, { method: 'POST', body: { problemId: problemSel.value, language: lang.value, code: contestEditor.getValue(), mode: mode.value } });
-          toast('已提交，等待比赛结束后统一评测'); route();
+          const selected = c.problems.find((p) => p.id === problemSel.value);
+          const body = selected?.type === 'objective'
+            ? { problemId: problemSel.value, answer: answerSelect.value }
+            : { problemId: problemSel.value, language: lang.value, code: contestEditor.getValue(), mode: mode.value };
+          const r = await api(`/api/contests/${c.id}/submit`, { method: 'POST', body });
+          if (selected?.type === 'objective') toast(r.verdict === 'accepted' ? '回答正确！' : '回答错误', r.verdict !== 'accepted');
+          else toast('已提交，等待比赛结束后统一评测');
+          route();
         } catch (e) { handleError(e); }
       });
-    const form = card(el('h2', {}, '提交代码'), box2, c.format === 'ioi' ? field('IOI 模式', mode) : null,
+    const form = card(el('h2', {}, '提交代码'), box2, modeField, answerField,
       el('p', { class: 'mini-title' }, '源代码 · IDE'), editorHost, el('div', { class: 'editor-toolbar' }, submitBtn));
     box.appendChild(form);
     contestEditor = createCodeEditor(code, '', 'c++17');
     if (contestEditor.cm) contestEditor.cm.setOption('extraKeys', { 'Ctrl-Enter': () => submitBtn.click() });
     lang.addEventListener('change', () => contestEditor.setLanguage(lang.value));
+    const syncProblemInput = () => {
+      const selected = c.problems.find((p) => p.id === problemSel.value);
+      const isObjective = selected?.type === 'objective';
+      answerField.hidden = !isObjective;
+      langField.hidden = isObjective;
+      modeField.hidden = isObjective || c.format !== 'ioi';
+      editorHost.hidden = isObjective;
+      if (isObjective) {
+        answerSelect.replaceChildren(...(selected.options || []).map((o) => el('option', { value: o.key }, `${o.key}. ${o.text}`)));
+      } else if (contestEditor.cm) {
+        setTimeout(() => contestEditor.refresh(), 0);
+      }
+    };
+    problemSel.addEventListener('change', syncProblemInput);
+    syncProblemInput();
   } else if (c.status === 'running' && c.collector) {
     box.appendChild(notice('本场使用 CSP 本地收卷：请直接在本机文件夹编写代码，比赛结束后由收码器统一收取。'));
   }
