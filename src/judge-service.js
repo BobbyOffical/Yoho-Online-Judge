@@ -167,7 +167,8 @@ export async function grade({ language, code, packageBase64, ioMode = 'default' 
       const memory = run.memory || 0;
       if (status === 'accepted' && run.exitStatus !== 0) status = 'runtime_error';
       if (status === 'accepted' && time > timeMs * 1000000) status = 'time_limit_exceeded';
-      if (status === 'accepted' && memory > memoryMB * 1024) status = 'memory_limit_exceeded';
+      // go-judge reports memory in bytes; our API exposes KiB.
+      if (status === 'accepted' && memory > memoryMB * 1024 * 1024) status = 'memory_limit_exceeded';
       if (status === 'accepted') {
         const expected = fs.readFileSync(path.join(testDir, c.output));
         const actualId = run.fileIds?.[fileIo ? fileIo + '.out' : 'stdout'];
@@ -182,7 +183,7 @@ export async function grade({ language, code, packageBase64, ioMode = 'default' 
       }
       await dropFiles(Object.values(run.fileIds || {}));
       if (status !== 'accepted') allOk = false;
-      caseResults.push({ id: c.id, status, score: status === 'accepted' ? 100 : 0, time_ms: Math.round(time / 1000000), memory_kb: memory });
+      caseResults.push({ id: c.id, status, score: status === 'accepted' ? 100 : 0, time_ms: Math.round(time / 1000000), memory_kb: Math.round(memory / 1024) });
     }
 
     // 3) score aggregate: look at subtasks if present, else per-case.
