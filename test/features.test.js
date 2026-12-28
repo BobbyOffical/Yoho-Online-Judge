@@ -128,8 +128,11 @@ test('Hydro 题包合集、UID 组题、远程提交轮询与结束后统一评�
     assert.deepEqual(remote.remote, { subType: 'ybtbas', target: 'ybtbas/P1' });
     assert.equal(remote.needsJudge, false);
     assert.equal(remote.casesCount, 0);
+    assert.equal(remote.memoryMb, 64);
+    assert.equal(remote.timeMs, 1000);
     const escaped = r.data.problems.find((p) => p.pid === 'REM2');
     assert.equal(escaped.title, '带_转义标题');
+    assert.equal(escaped.memoryMb, 32);
 
     // 未配置 Hydro 时不能发布远程题
     r = await admin.call(`/api/problems/${remote.id}/publish`, { method: 'POST', body: {} });
@@ -367,8 +370,11 @@ test('管理员仅可在授权确认后抓取洛谷题面；普通用户不能�
 test('题库标准 IO 做题、CSP 仍要求文件 IO、AI 生成测试数据与 Markdown 渲染', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yoho-practice-'));
   const clock = { now: Date.parse('2026-12-28T10:00:00+08:00') };
+  let lastJudgeBody = null;
   const judgeServer = http.createServer(async (req, res) => {
-    for await (const _ of req) { /* consume */ }
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    lastJudgeBody = JSON.parse(Buffer.concat(chunks).toString('utf8'));
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ verdict: 'accepted', score: 100, cases: [{ id: 1, status: 'accepted', score: 100, time_ms: 1, memory_kb: 1024 }], message: 'ok' }));
   });
@@ -409,6 +415,7 @@ test('题库标准 IO 做题、CSP 仍要求文件 IO、AI 生成测试数据与
     assert.equal(r.data.status, 'done');
     assert.equal(r.data.verdict, 'accepted');
     assert.equal(r.data.score, 100);
+    assert.equal(lastJudgeBody.ioMode, 'stdio');
     r = await admin.call(`/api/problems/${standard.id}/submissions`);
     assert.equal(r.status, 200);
     assert.equal(r.data.length, 1);
@@ -430,10 +437,17 @@ test('题库标准 IO 做题、CSP 仍要求文件 IO、AI 生成测试数据与
     r = await admin.call(`/api/problems/${fileProblem.id}/publish`, { method: 'POST', body: {} });
     assert.equal(r.status, 200);
     r = await admin.call('/api/contests', { method: 'POST', body: {
-      title: 'CSP 文件 IO 比赛', format: 'csp', start: clock.now + 1000, end: clock.now + 3600000,
-      publish: true, collector: true, problemUids: [fileProblem.pid],
+      title: 'CSP 文件 IO 比赛', format: 'csp', start: clock.now - 60000, end: clock.now + 3600000,
+      publish: true, collector: false, problemUids: [fileProblem.pid],
     } });
     assert.equal(r.status, 200, JSON.stringify(r.data));
+    const cspContest = r.data;
+    r = await admin.call(`/api/contests/${cspContest.id}/submit`, { method: 'POST', body: { problemId: fileProblem.id, language: 'c++17', code: 'int main(){}' } });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    clock.now = cspContest.end + 1000;
+    r = await admin.call(`/api/contests/${cspContest.id}/judge`, { method: 'POST', body: {} });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.equal(lastJudgeBody.ioMode, 'default');
 
     // AI 生成测试数据（要求显式确认，生成后标记未独立验题）。
     r = await admin.call('/api/admin/ai', { method: 'POST', body: { endpoint: aiBase + '/v1', model: 'mock-model', apiKey: 'test-key' } });

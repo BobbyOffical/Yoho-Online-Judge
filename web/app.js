@@ -559,7 +559,7 @@ async function renderProblem(id) {
   const meta = softCard(el('h3', {}, '评测信息'),
     p.type === 'remote_judge'
       ? el('p', {}, `远程目标：${p.remote?.subType || '?'} / ${p.remote?.target || '?'}`)
-      : el('p', {}, p.fileIo ? `文件 IO：${p.fileIo}.in / ${p.fileIo}.out` : '标准 IO'),
+      : el('p', {}, p.fileIo ? `题库练习：标准 IO；CSP 比赛：${p.fileIo}.in / ${p.fileIo}.out` : '标准 IO'),
     el('p', { class: 'small muted' }, `${p.timeMs} ms / ${p.memoryMb} MiB · ${p.type === 'remote_judge' ? '远程评测' : p.casesCount + ' 个测试点'}`),
     ...p.subtasks.map((s) => el('p', { class: 'small' }, `子任务 ${s.points} 分 · ${s.type} · ${s.cases} 点 · ${s.timeMs} ms / ${s.memoryMb} MiB`)));
   side.appendChild(meta);
