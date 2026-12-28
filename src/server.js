@@ -414,6 +414,9 @@ export function createApp(options = {}) {
       out.meta = meta;
       out.config = cfg;
       out.entries = db.prepare('SELECT e.*, u.name FROM entries e JOIN users u ON u.id=e.uid WHERE e.contest=?').all(row.id);
+      out.appeals = db.prepare('SELECT a.*, u.name FROM appeals a JOIN users u ON u.id=a.uid WHERE a.contest=? ORDER BY a.created DESC').all(row.id);
+    } else if (user) {
+      out.appeals = db.prepare('SELECT id,submission,status,reason,response,created,resolved FROM appeals WHERE contest=? AND uid=? ORDER BY created DESC').all(row.id, user.id);
     }
     return out;
   }
@@ -1785,6 +1788,40 @@ export function createApp(options = {}) {
       const counts = db.prepare('SELECT status, COUNT(*) AS n FROM submissions WHERE contest=? GROUP BY status').all(c.id);
       audit(db, user.id, 'contest.judge', { contestId: c.id, counts });
       return { ok: true, counts };
+    }
+    m = /^\/api\/contests\/([^/]+)\/submissions\/([^/]+)\/appeal$/.exec(pathname);
+    if (method === 'POST' && m) {
+      const c = db.prepare('SELECT * FROM contests WHERE id=?').get(m[1]);
+      if (!c || !c.published) fail(404, '比赛不存在');
+      if (nowFn() < c.end) fail(409, '比赛结束后才能提交申诉');
+      const submission = db.prepare('SELECT * FROM submissions WHERE id=? AND contest=?').get(m[2], c.id);
+      if (!submission || submission.uid !== user.id) fail(404, '提交不存在');
+      const existing = db.prepare("SELECT 1 FROM appeals WHERE submission=? AND status='open'").get(submission.id);
+      if (existing) fail(409, '该提交已有待处理申诉');
+      const body = await readJson(req);
+      const reason = typeof body.reason === 'string' ? body.reason.trim() : '';
+      if (!reason || reason.length > 2000) fail(422, '申诉说明需要 1–2000 个字符');
+      const id = uid('appeal');
+      db.prepare('INSERT INTO appeals (id,contest,submission,uid,reason,status,created) VALUES (?,?,?,?,?,?,?)')
+        .run(id, c.id, submission.id, user.id, reason, 'open', nowFn());
+      audit(db, user.id, 'contest.appeal.create', { contestId: c.id, submissionId: submission.id, appealId: id });
+      return db.prepare('SELECT * FROM appeals WHERE id=?').get(id);
+    }
+    m = /^\/api\/contests\/([^/]+)\/appeals\/([^/]+)\/resolve$/.exec(pathname);
+    if (method === 'POST' && m) {
+      if (!isAdmin) fail(403, '需要管理员权限');
+      const c = db.prepare('SELECT * FROM contests WHERE id=?').get(m[1]);
+      if (!c) fail(404, '比赛不存在');
+      const appeal = db.prepare('SELECT * FROM appeals WHERE id=? AND contest=?').get(m[2], c.id);
+      if (!appeal) fail(404, '申诉不存在');
+      if (appeal.status !== 'open') fail(409, '该申诉已经处理');
+      const body = await readJson(req);
+      if (!['accepted', 'rejected'].includes(body.decision)) fail(422, '处理结果需为 accepted 或 rejected');
+      const response = typeof body.response === 'string' ? body.response.trim().slice(0, 2000) : '';
+      db.prepare('UPDATE appeals SET status=?, resolved_by=?, resolved=?, response=? WHERE id=?')
+        .run(body.decision, user.id, nowFn(), response, appeal.id);
+      audit(db, user.id, 'contest.appeal.resolve', { contestId: c.id, appealId: appeal.id, decision: body.decision });
+      return db.prepare('SELECT * FROM appeals WHERE id=?').get(appeal.id);
     }
     m = /^\/api\/contests\/([^/]+)\/entries$/.exec(pathname);
     if (method === 'POST' && m) {

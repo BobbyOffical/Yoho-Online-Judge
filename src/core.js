@@ -38,6 +38,8 @@ export function sqlite(file) {
   CREATE TABLE IF NOT EXISTS entries(contest TEXT NOT NULL,uid TEXT NOT NULL,exam_no TEXT,PRIMARY KEY(contest,uid));
   CREATE TABLE IF NOT EXISTS submissions(id TEXT PRIMARY KEY,contest TEXT NOT NULL,problem TEXT NOT NULL,uid TEXT NOT NULL,code TEXT NOT NULL,language TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending',score REAL,verdict TEXT,detailed TEXT,hydro_url TEXT,hydro_id TEXT,created INTEGER NOT NULL,submitted_at INTEGER NOT NULL,source TEXT NOT NULL DEFAULT 'web',mode TEXT NOT NULL DEFAULT 'points');
   CREATE INDEX IF NOT EXISTS submissions_rank ON submissions(contest,uid,problem,submitted_at);
+  CREATE TABLE IF NOT EXISTS appeals(id TEXT PRIMARY KEY,contest TEXT NOT NULL,submission TEXT NOT NULL,uid TEXT NOT NULL,reason TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'open',created INTEGER NOT NULL,resolved_by TEXT,resolved INTEGER,response TEXT);
+  CREATE INDEX IF NOT EXISTS appeals_contest ON appeals(contest,created);
   CREATE TABLE IF NOT EXISTS audits(id INTEGER PRIMARY KEY AUTOINCREMENT,uid TEXT,action TEXT NOT NULL,payload TEXT,created INTEGER NOT NULL);
   CREATE TABLE IF NOT EXISTS knowledge(id TEXT PRIMARY KEY,name TEXT UNIQUE NOT NULL,content TEXT NOT NULL,source TEXT,license TEXT,created INTEGER NOT NULL);
   `);
