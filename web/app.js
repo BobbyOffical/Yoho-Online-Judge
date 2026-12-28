@@ -725,6 +725,20 @@ async function renderProblem(id) {
   if (typeof codeEditor !== 'undefined') setTimeout(() => codeEditor.refresh(), 0);
 }
 
+function appealDialog(c, submission) {
+  const reason = textarea({ rows: 5, placeholder: '说明对判题结果或题目数据的疑问（最多 2000 字）' });
+  const submit = button('提交申诉', async () => {
+    try {
+      if (!reason.value.trim()) throw new Error('请填写申诉说明');
+      await api(`/api/contests/${c.id}/submissions/${submission.id}/appeal`, { method: 'POST', body: { reason: reason.value.trim() } });
+      closeModal(); toast('申诉已提交，等待管理员处理'); route();
+    } catch (e) { handleError(e); }
+  });
+  openModal('提交申诉', el('div', {},
+    notice('比赛结束后才可申诉；管理员处理前不能重复提交同一提交的申诉。') ,
+    field('申诉说明', reason), submit));
+}
+
 function explainDialog(problemId) {
   const problems = state.problemList || [];
   const code = textarea({ rows: 7, placeholder: '粘贴相关代码片段（可选，不要放账号密钥）' });
@@ -974,9 +988,36 @@ async function renderContest(id) {
         const det = el('details'); det.appendChild(el('summary', {}, '查看代码')); det.appendChild(el('pre', { class: 'md' }, s.code));
         item.appendChild(det);
       }
+      if (state.user.role !== 'admin' && c.status === 'ended') {
+        const openAppeal = (c.appeals || []).find((a) => a.submission === s.id && a.status === 'open');
+        const appealBtn = button(openAppeal ? '申诉处理中' : '提交申诉', () => appealDialog(c, s), 'btn ghost mini');
+        if (openAppeal) appealBtn.disabled = true;
+        item.appendChild(el('div', { class: 'actions' }, appealBtn));
+      }
       sc.appendChild(item);
     }
     box.appendChild(sc);
+  }
+  if (state.user.role === 'admin' && c.appeals?.length) {
+    const appeals = card(el('h2', {}, '申诉'));
+    for (const a of c.appeals) {
+      const row = el('div', { class: 'list-item' },
+        el('div', { class: 'item-head' }, el('strong', {}, `${a.name || '用户'} · 申诉`), pill(a.status, a.status === 'open' ? 'warn' : 'ready')),
+        el('p', { class: 'small muted' }, `提交 ID：${a.submission} · ${fmt(a.created)}`),
+        el('pre', { class: 'md' }, a.reason));
+      if (a.status === 'open') {
+        const response = textarea({ rows: 2, placeholder: '处理说明（可选）' });
+        row.append(response, el('div', { class: 'actions' },
+          button('接受申诉', async () => {
+            try { await api(`/api/contests/${c.id}/appeals/${a.id}/resolve`, { method: 'POST', body: { decision: 'accepted', response: response.value } }); toast('已接受申诉'); route(); } catch (e) { handleError(e); }
+          }, 'btn mini'),
+          button('拒绝申诉', async () => {
+            try { await api(`/api/contests/${c.id}/appeals/${a.id}/resolve`, { method: 'POST', body: { decision: 'rejected', response: response.value } }); toast('已拒绝申诉'); route(); } catch (e) { handleError(e); }
+          }, 'btn ghost mini')));
+      } else if (a.response) row.appendChild(el('p', { class: 'small' }, a.response));
+      appeals.appendChild(row);
+    }
+    box.appendChild(appeals);
   }
   render(box);
   if (contestEditor) setTimeout(() => contestEditor.refresh(), 0);
