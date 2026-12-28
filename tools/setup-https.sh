@@ -4,7 +4,7 @@
 set -euo pipefail
 REPO_DIR="${YOHO_REPO_DIR:-/opt/yoho-oj}"
 CERT_DIR="${YOHO_TLS_DIR:-/etc/yoho-tls}"
-PUBLIC_IP="${1:-${YOHO_PUBLIC_IP:-}}"
+PUBLIC_IP="${1:-${YOHO_PUBLIC_IP:-${PUBLIC_IP:-}}}"
 if [ -z "$PUBLIC_IP" ]; then
   echo "usage: PUBLIC_IP=<public-ip> bash tools/setup-https.sh" >&2
   exit 1
