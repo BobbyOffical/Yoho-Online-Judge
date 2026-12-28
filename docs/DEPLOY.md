@@ -147,7 +147,14 @@ python3 /opt/yoho-oj/tools/check-deployment.py
 
 ## 9. 已知限制与待办
 
-- HTTPS：当前服务器公网 80/443 不可达且没有用户域名，未配置可信证书反向代理；设置域名并放行 443 后应启用 Caddy/Nginx、Secure Cookie，并重新验证登录。
+- HTTPS：服务器内置了轻量反向代理 `tools/https-proxy.mjs`。在签发 IP SAN 自签证书并注册 PM2 后可本机验证：
+
+```bash
+PUBLIC_IP=你的公网IP bash /opt/yoho-oj/tools/setup-https.sh
+curl -k https://127.0.0.1/api/public/health
+```
+
+代理会设置 `X-Forwarded-Proto: https`，Yoho 的会话 Cookie 会自动带 `Secure`。自签 IP 证书浏览器会提示不受信任；公网用户正式使用前应在云安全组放行 80/443，并优先把自签证书替换为域名证书（例如 Caddy/Nginx + Let's Encrypt）。当前生产服务器公网 80/443 尚未放行，且没有用户域名，因此公网 HTTPS 尚未完成验收。
 - GESP 目前支持单选题；图形化编程与官方逐级大纲尚未实现。
 - CSP 本地收卷已有文件 IO 强制校验和收码器；官方 NOI Linux 2.0 编译器版本、CHECKER 等仍需逐项核对。
 - 比赛支持 IOI points/full、ICPC 罚时/封榜、CSP/GESP 计分和每题提交次数上限；申诉流程与管理员重测 UI 审计尚待完善。
