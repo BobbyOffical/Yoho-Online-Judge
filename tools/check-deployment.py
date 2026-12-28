@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import urllib.request
+import ssl
 
 CHECKS = []
 
@@ -48,11 +49,21 @@ def main():
             record("static " + path, status == 200, str(status))
         except Exception as error:
             record("static " + path, False, str(error))
+    if os.path.isfile("/etc/yoho-tls/yoho.crt"):
+        try:
+            context = ssl._create_unverified_context()
+            with urllib.request.urlopen("https://127.0.0.1/api/public/health", context=context, timeout=8) as response:
+                body = json.loads(response.read())
+                record("local HTTPS health (self-signed)", response.status == 200 and body.get("ok") is True, str(response.status))
+        except Exception as error:
+            record("local HTTPS health (self-signed)", False, str(error))
     try:
         data = json.loads(subprocess.check_output(["pm2", "jlist"], text=True))
         online = {item["name"]: item.get("pm2_env", {}).get("status") for item in data}
         for name in ("yoho-web", "yoho-judge", "yoho-sandbox", "hydrooj-yoho"):
             record("pm2 " + name, online.get(name) == "online", str(online.get(name)))
+        if os.path.isfile("/etc/yoho-tls/yoho.crt"):
+            record("pm2 yoho-https", online.get("yoho-https") == "online", str(online.get("yoho-https")))
     except Exception as error:
         record("pm2 process list", False, str(error))
     try:
