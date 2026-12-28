@@ -1117,7 +1117,12 @@ function userDialog() {
 }
 
 // ---------- routing ----------
-async function route() {
+let routeChain = Promise.resolve();
+function route() {
+  routeChain = routeChain.catch(() => {}).then(renderRouteOnce);
+  return routeChain;
+}
+async function renderRouteOnce() {
   if (!state.user) { renderAuth(); return; }
   clearTimer();
   const hash = location.hash.replace(/^#\/?/, '') || 'home';
