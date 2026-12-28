@@ -8,6 +8,7 @@ Yoho Online Judge（简称 Yoho OJ）是一个自用信息学练习与比赛原�
 - **Hydro 题包导入**：支持单题或合集 ZIP（例如 `ybtbas.zip` 这种一个目录一道题、内含数百道题的 Hydro 题包），也支持带目录条目的普通 ZIP。普通程序题会解析本地 `.in/.out` 测试数据；`type: remote_judge` 题（`subType` + `target`）会解析为远程题草稿。两类题都先保存为草稿，管理员检查后再发布；自定义 checker / interactive 题仍会明确拒绝，不会误用。
 - **用户自建题目与题目附件**：任意已登录用户可以创建题目草稿（Markdown 题面、时间/内存限制、可选文件 IO、测试点），创建者或管理员可以替换本地测试点。题目的创建者或管理员可以上传附件（单个不超过 8 MiB、每题最多 20 个），有权查看该题的用户可以下载；草稿只对创建者和管理员可见。普通用户创建的题目需要管理员发布。
 - **Hydro 远程评测**：管理台可配置 Hydro 站点 URL、域 ID、机器人账号 / 密码或登录 Cookie。`remote_judge` 题提交时由 Yoho 登录 Hydro、调用题目的提交接口并轮询记录，按 Hydro 状态码映射为 AC / WA / TLE / MLE / RE / CE；不会在 Yoho Web 进程执行远程题的代码。题包 `target` 中的题号作为默认 Hydro 题目 UID，管理员可在题目页覆盖 Hydro 域/题目 UID。需要在目标 Hydro 上已经配置对应的远程评测 provider（例如 ybtbas / luogu）和可用机器人账号。
+- **在线做题 / IDE / Markdown / AI 测点**：题库中的已发布题目可直接在线提交并立即返回结果（标准 IO 或题目自己配置的文件 IO）；比赛提交页和题库做题页内置离线 CodeMirror 编辑器（行号、语法高亮、括号匹配、自动缩进、语言切换、Ctrl+Enter 提交）。题面由内置 Markdown 渲染器排版显示并转义原始 HTML。管理员/题目创建者可以让 AI 根据题面与标程思路生成 10–20 组测试点（会替换旧测试点，必须显式确认，界面会标记“AI 生成、尚未独立验题”）。CSP 赛制仍强制文件 IO；题库练习和普通赛制允许标准 IO。
 - **洛谷题面抓取**：管理员可在题库页按题号（最多 20 个，限速逐题）抓取洛谷公开题面，保存为 `remote_judge` 草稿（默认 `luogu/Pxxx` 目标），必须填写授权/许可说明并确认授权。实现不登录洛谷、不保存 Cookie、不绕过验证码/403/429；遇到风控会明确失败。洛谷题面并非自动开放许可，请只导入允许自用或个人学习引用的内容；实际评测仍依赖已配置的 Hydro 远程评测。
 - **比赛题目 UID 与可见性**：创建/编辑比赛时必须输入题目 UID（题号或内部 UID，逗号/空格/换行分隔），后端校验题目存在且已发布。比赛可选择可见性：`public`（公开，未开始仅隐藏题面）、`contestants`（结束前仅管理员和本场参赛者可见）、`after_end`（结束前所有人不可见，管理员可预览）。隐藏策略同时作用于题库、题面、附件下载、提交、榜单/提交列表接口，不只是前端遮罩。
 - **知识图谱**：14 个内置知识点及先修关系；按真实评测结果区分待验证 / 薄弱 / 练习中 / 较稳定；提供每日训练计划草案（规则或 AI 起草，人工确认后生效）。
@@ -32,6 +33,25 @@ sudo bash tools/install-judge.sh
 评测适配器只在本机 `127.0.0.1:5051` 监听，go-judge 只在 `127.0.0.1:5050` 监听；Yoho 的 `YOHO_JUDGE_URL` 指向 `http://127.0.0.1:5051/evaluate`。Yoho 会把题包 base64、源代码和语言发给适配器，适配器在 go-judge 沙箱编译运行。两端都可以在反向代理后暴露；当前适配器默认不要求 Bearer token，生产请勿直接暴露公网端口。
 
 `tools/e2e_remote.mjs` 是用 SSH 隧道进行真实 seen end-to-end 测试的脚本；`tools/make-fixture.mjs` 生成最小文件 IO 题包。
+
+### Hydro OJ 远程评测（ybtbas 题库必备插件）
+
+`ybtbas.zip` 本身只是 Hydro 题库，不包含评测程序。按包内 README，必须先部署 Hydro OJ 并安装 `hydroac-client` 插件，再导入题库：
+
+```bash
+# 在 Linux 服务器的隔离目录安装 Hydro OJ（需已有 MongoDB）
+mkdir -p /opt/hydro-yoho && cd /opt/hydro-yoho
+npm install hydrooj@5.1.5 @hydrooj/ui-default@4.59.2 --omit=dev
+# ~/.hydro/config.json 指向 MongoDB；注册 addon
+mkdir -p /opt/hydro-yoho/addons/hydroac-client
+curl -fL https://hydro.ac/hydroac-client.zip -o /tmp/hydroac-client.zip
+unzip -o /tmp/hydroac-client.zip -d /opt/hydro-yoho/addons/hydroac-client
+./node_modules/.bin/hydrooj addon add /opt/hydro-yoho/node_modules/@hydrooj/ui-default
+./node_modules/.bin/hydrooj addon add /opt/hydro-yoho/addons/hydroac-client
+pm2 start /opt/hydro-yoho/node_modules/hydrooj/bin/hydrooj.js --name hydrooj-yoho
+```
+
+然后用 Hydro 管理员账号在 `/d/system/problem/import/hydro` 上传 `ybtbas.zip`（或从 Hydro 的“Import From Hydro”导入），等待导入完成后确认 `hydroac-remotejudge connection established`。Yoho 管理台的“Hydro 远程评测”填写该 Hydro 的 URL（本机用 `http://127.0.0.1:8888`）、域 `system` 和一个有提交权限的机器人账号/Cookie；`hydroac-client` 通过 `ws.hydrooj.com` 远端评测，不能用 `target` 的 `ybtbas` 前缀当本地域。当前服务器上的 Hydro 数据目录是独立 MongoDB 数据库（`hydro_yoho`），凭据保存在服务器 `/root/.hydro/yoho-credentials.txt`，不会纳入 Git。
 
 
 - **网页进程不运行用户代码。** 本地题正式评测通过独立的隔离评测服务完成：管理员在“管理台”填写评测服务 URL/令牌，或设置环境变量 `YOHO_JUDGE_URL` / `YOHO_JUDGE_TOKEN`。该服务可由仓库的 `src/judge-service.js` + go-judge 提供，也可由其他 HydroJudge / go-judge 等沙箱；Yoho 会把题目 ZIP 的 base64、源代码和语言发送给它，并期望返回 JSON：`{"verdict":"accepted|wrong_answer|partial|time_limit_exceeded|memory_limit_exceeded|runtime_error|compile_error|system_error","score":0-100,"cases":[...],"message":"..."}`。没有本地评测服务时本地题提交会记录评测错误；远程题使用管理台配置的 Hydro 远程评测。

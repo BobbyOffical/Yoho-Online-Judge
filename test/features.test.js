@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createApp } from '../src/server.js';
 import { zipEntries } from '../src/csp.js';
+import { renderMarkdown } from '../web/markdown.js';
 
 function listen(server) {
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(`http://127.0.0.1:${server.address().port}`)));
@@ -360,5 +361,100 @@ test('管理员仅可在授权确认后抓取洛谷题面；普通用户不能�
     assert.equal(r.data.memoryMb, 128);
   } finally {
     await close(server); app.db.close(); fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('题库标准 IO 做题、CSP 仍要求文件 IO、AI 生成测试数据与 Markdown 渲染', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yoho-practice-'));
+  const clock = { now: Date.parse('2026-12-28T10:00:00+08:00') };
+  const judgeServer = http.createServer(async (req, res) => {
+    for await (const _ of req) { /* consume */ }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ verdict: 'accepted', score: 100, cases: [{ id: 1, status: 'accepted', score: 100, time_ms: 1, memory_kb: 1024 }], message: 'ok' }));
+  });
+  const judgeBase = await listen(judgeServer);
+  const aiServer = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({
+      cases: [{ input: '100 231\n', output: '331\n' }, { input: '0 0\n', output: '0\n' }],
+      notes: '覆盖零与较大输入，仍需参考程序确认。',
+    }) } }] }));
+  });
+  const aiBase = await listen(aiServer);
+  const app = createApp({ dir: path.join(root, 'data'), env: {}, now: () => clock.now });
+  const server = http.createServer(app.handle);
+  const base = await listen(server);
+  const admin = makeClient(base);
+  try {
+    let r = await admin.call('/api/setup', { method: 'POST', body: { name: 'admin', password: 'correct-horse-battery' } });
+    admin.setSession(r.data);
+    r = await admin.call('/api/problems', { method: 'POST', body: {
+      title: '标准 IO 加法', statement: '# 加法\n\n输入两个整数 a、b，输出 **a+b**。',
+      timeMs: 1000, memoryMb: 128, cases: [{ input: '1 2\n', output: '3\n' }],
+    } });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    const standard = r.data;
+    assert.equal(standard.fileIo, null);
+    assert.equal(standard.casesCount, 1);
+    r = await admin.call(`/api/problems/${standard.id}/publish`, { method: 'POST', body: {} });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    r = await admin.call('/api/admin/judge', { method: 'POST', body: { url: judgeBase } });
+    assert.equal(r.status, 200);
+
+    // 题库标准 IO 题可直接做题，不需要进入 CSP 收卷或文件 IO。
+    r = await admin.call(`/api/problems/${standard.id}/submit`, { method: 'POST', body: { language: 'c++17', code: '#include <iostream>\nint main(){int a,b;std::cin>>a>>b;std::cout<<a+b;}' } });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.equal(r.data.status, 'done');
+    assert.equal(r.data.verdict, 'accepted');
+    assert.equal(r.data.score, 100);
+    r = await admin.call(`/api/problems/${standard.id}/submissions`);
+    assert.equal(r.status, 200);
+    assert.equal(r.data.length, 1);
+    assert.equal(r.data[0].verdict, 'accepted');
+
+    // CSP 赛制必须使用文件 IO，即使关闭本地收卷也一样。
+    r = await admin.call('/api/contests', { method: 'POST', body: {
+      title: 'CSP 文件 IO 校验', format: 'csp', start: clock.now + 1000, end: clock.now + 3600000,
+      publish: false, collector: false, problemUids: [standard.pid],
+    } });
+    assert.equal(r.status, 422);
+    assert.match(r.data.error, /文件 IO/);
+    r = await admin.call('/api/problems', { method: 'POST', body: {
+      title: '文件 IO 加法', statement: '读入 sum.in，输出 sum.out。', filename: 'sum',
+      timeMs: 1000, memoryMb: 128, cases: [{ input: '2 3\n', output: '5\n' }],
+    } });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    const fileProblem = r.data;
+    r = await admin.call(`/api/problems/${fileProblem.id}/publish`, { method: 'POST', body: {} });
+    assert.equal(r.status, 200);
+    r = await admin.call('/api/contests', { method: 'POST', body: {
+      title: 'CSP 文件 IO 比赛', format: 'csp', start: clock.now + 1000, end: clock.now + 3600000,
+      publish: true, collector: true, problemUids: [fileProblem.pid],
+    } });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+
+    // AI 生成测试数据（要求显式确认，生成后标记未独立验题）。
+    r = await admin.call('/api/admin/ai', { method: 'POST', body: { endpoint: aiBase + '/v1', model: 'mock-model', apiKey: 'test-key' } });
+    assert.equal(r.status, 200);
+    r = await admin.call(`/api/problems/${standard.id}/generate-tests`, { method: 'POST', body: { confirm: false } });
+    assert.equal(r.status, 422);
+    r = await admin.call(`/api/problems/${standard.id}/generate-tests`, { method: 'POST', body: { confirm: true } });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.equal(r.data.casesCount, 2);
+    assert.equal(r.data.aiTests, true);
+    r = await admin.call('/api/ai/explain', { method: 'POST', body: { problemId: standard.id, code: 'int main(){}', question: '怎么读入？' } });
+    assert.equal(r.status, 200);
+
+    const rendered = renderMarkdown('# 标题\n\n输入 **a+b**，输出 `sum`。\n\n```cpp\nint main() { return 0; }\n```\n\n<script>alert(1)</script>');
+    assert.match(rendered, /<h2>标题<\/h2>/);
+    assert.match(rendered, /<strong>a\+b<\/strong>/);
+    assert.match(rendered, /<code>sum<\/code>/);
+    assert.match(rendered, /<pre><code>int main\(\) \{ return 0; \}<\/code><\/pre>/);
+    assert.equal(rendered.includes('<script>'), false);
+    assert.match(rendered, /&lt;script&gt;/);
+  } finally {
+    await close(server); await close(judgeServer); await close(aiServer); app.db.close(); fs.rmSync(root, { recursive: true, force: true });
   }
 });
