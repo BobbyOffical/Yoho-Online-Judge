@@ -1266,6 +1266,42 @@ async function renderAdmin() {
       }, 'btn ghost')));
   box.appendChild(agentCard);
 
+  const cf = d.settings.cloudflare || {};
+  const cfHost = input({ placeholder: 'oj.example.com（Cloudflare 中被代理的域名）', value: cf.hostname || '' });
+  const cfToken = input({ type: 'password', placeholder: cf.hasToken ? '已设置 Tunnel Token，留空保持不变' : 'Cloudflare Tunnel Token（Zero Trust → Networks → Tunnels）' });
+  const cfState = softCard(el('h3', {}, 'Cloudflare Tunnel 状态'),
+    el('p', {}, `域名：${cf.hostname || '未设置'} · 状态：${cf.running ? '运行中' : '未运行'}${cf.pid ? '（PID ' + cf.pid + '）' : ''}`),
+    cf.error ? notice('错误：' + cf.error, 'error') : null,
+    cf.log ? el('pre', { class: 'md' }, cf.log) : null);
+  const cloudflareCard = card(el('h2', {}, 'Cloudflare Tunnel 公网入口'),
+    el('p', { class: 'small muted' }, '在 Cloudflare 控制台把域名代理到 Tunnel，并在 Tunnel 的 Public Hostname 里把 Subdomain/Domain 指向 http://localhost:3000；这里填写同一域名和 Tunnel Token 后启动。Yoho 会自动运行 cloudflared 把域名转发到本机 3000。Token 只保存在服务器，不回显。'),
+    field('绑定域名', cfHost), field('Tunnel Token', cfToken),
+    el('div', { class: 'actions' },
+      button('保存并启动 Tunnel', async () => {
+        try {
+          await api('/api/admin/cloudflare', { method: 'POST', body: { hostname: cfHost.value.trim(), token: cfToken.value.trim() } });
+          await api('/api/admin/cloudflare/start', { method: 'POST', body: {} });
+          toast('Cloudflare Tunnel 已启动'); route();
+        } catch (e) { handleError(e); }
+      }),
+      button('仅保存', async () => {
+        try {
+          await api('/api/admin/cloudflare', { method: 'POST', body: { hostname: cfHost.value.trim(), token: cfToken.value.trim() } });
+          toast('Cloudflare 设置已保存'); route();
+        } catch (e) { handleError(e); }
+      }, 'btn ghost mini'),
+      button('启动', async () => {
+        try { await api('/api/admin/cloudflare/start', { method: 'POST', body: {} }); toast('Tunnel 已启动'); route(); } catch (e) { handleError(e); }
+      }, 'btn ghost mini'),
+      button('停止', async () => {
+        try { await api('/api/admin/cloudflare/stop', { method: 'POST', body: {} }); toast('Tunnel 已停止'); route(); } catch (e) { handleError(e); }
+      }, 'btn ghost mini'),
+      button('清除 Token', async () => {
+        try { await api('/api/admin/cloudflare', { method: 'POST', body: { clearToken: true } }); toast('Token 已清除'); route(); } catch (e) { handleError(e); }
+      }, 'btn ghost mini')),
+    cfState);
+  box.appendChild(cloudflareCard);
+
   // jobs
   const jobs = card(el('h2', {}, '待确认任务与历史'));
   const newJob = async (kind, extra = {}) => {

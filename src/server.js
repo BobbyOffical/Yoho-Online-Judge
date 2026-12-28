@@ -5,6 +5,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   sqlite, seed, uid, now as nowMs, sha, json, setting, setSetting, tx,
@@ -147,6 +148,65 @@ export function createApp(options = {}) {
     if (changed) db.prepare('UPDATE problems SET spec=? WHERE id=?').run(json(spec), row.id);
   }
   const nowFn = () => (options.now ? options.now() : nowMs());
+  // Cloudflare Tunnel supervisor: spawns `cloudflared tunnel run` with the stored
+  // token and hostname when configured. Secrets stay in SQLite and are never echoed.
+  let cloudflaredChild = null;
+  let cloudflaredLog = '';
+  let cloudflaredError = '';
+  const cloudflaredBin = options.cloudflaredBin || process.env.YOHO_CLOUDFLARED_BIN || '/usr/local/bin/cloudflared';
+  const cloudflaredArgs = options.cloudflaredArgs || (process.platform === 'win32' ? [] : ['--no-autoupdate', 'tunnel', '--token=' + getSettings().cloudflare.token, 'run']);
+  function cloudflaredStatus() {
+    let hostname = '', hasToken = false;
+    try { hostname = setting(db, 'cloudflare.hostname', '') || ''; hasToken = !!setting(db, 'cloudflare.token', ''); } catch {}
+    return {
+      hostname, hasToken, running: !!cloudflaredChild && cloudflaredChild.exitCode === null,
+      pid: cloudflaredChild && cloudflaredChild.exitCode === null ? cloudflaredChild.pid : null,
+      log: cloudflaredLog.slice(-2000), error: cloudflaredError.slice(-1000),
+    };
+  }
+  function stopCloudflareTunnel() {
+    if (cloudflaredChild && cloudflaredChild.exitCode === null) {
+      try { cloudflaredChild.kill('SIGTERM'); } catch {}
+      const child = cloudflaredChild;
+      setTimeout(() => { try { if (child.exitCode === null) child.kill('SIGKILL'); } catch {} }, 3000).unref?.();
+    }
+    cloudflaredChild = null;
+  }
+  function startCloudflareTunnel() {
+    const cfg = getSettings().cloudflare;
+    if (!cfg.hostname || !cfg.token) fail(409, '请先填写 Cloudflare 域名和 Tunnel Token');
+    stopCloudflareTunnel();
+    cloudflaredLog = ''; cloudflaredError = '';
+    try {
+      const spawnOptions = { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, TUNNEL_TOKEN: cfg.token } };
+      if (options.cloudflaredArgs) {
+        cloudflaredChild = spawn(cloudflaredBin, options.cloudflaredArgs, spawnOptions);
+      } else if (process.platform === 'win32') {
+        cloudflaredChild = spawn(cloudflaredBin, [], spawnOptions);
+      } else {
+        spawnOptions.detached = true;
+        cloudflaredChild = spawn(cloudflaredBin, [
+          '--no-autoupdate', 'tunnel',
+          '--token=' + cfg.token,
+          'run',
+        ], spawnOptions);
+      }
+      cloudflaredChild.stdout.on('data', (chunk) => { cloudflaredLog = (cloudflaredLog + chunk.toString()).slice(-6000); });
+      cloudflaredChild.stderr.on('data', (chunk) => { cloudflaredLog = (cloudflaredLog + chunk.toString()).slice(-6000); });
+      cloudflaredChild.on('error', (error) => { cloudflaredError = String(error?.message || error); });
+      cloudflaredChild.on('exit', (code) => { if (code !== 0) cloudflaredError = 'cloudflared 已退出（code ' + code + '）'; });
+    } catch (error) {
+      cloudflaredError = String(error?.message || error);
+      fail(500, '无法启动 cloudflared：' + cloudflaredError);
+    }
+    return cloudflaredStatus();
+  }
+  if (options.cloudflareAutoStart !== false) {
+    const cf = getSettings().cloudflare;
+    if (cf.hostname && cf.token && fs.existsSync(cloudflaredBin)) {
+      try { startCloudflareTunnel(); } catch (error) { cloudflaredError = String(error?.message || error); }
+    }
+  }
 
   function getSettings() {
     const raw = setting(db, 'agent', {}) || {};
@@ -166,6 +226,10 @@ export function createApp(options = {}) {
         username: env.YOHO_HYDRO_USERNAME || setting(db, 'hydro.username', ''),
         password: env.YOHO_HYDRO_PASSWORD || setting(db, 'hydro.password', ''),
         cookie: env.YOHO_HYDRO_COOKIE || setting(db, 'hydro.cookie', ''),
+      },
+      cloudflare: {
+        hostname: env.YOHO_CF_HOSTNAME || setting(db, 'cloudflare.hostname', ''),
+        token: env.YOHO_CF_TUNNEL_TOKEN || setting(db, 'cloudflare.token', ''),
       },
       agent: {
         enabled: env.YOHO_AGENT_ENABLED === '1' || raw.enabled === true,
@@ -1916,6 +1980,7 @@ export function createApp(options = {}) {
               username: settings.hydro.username, hasPassword: !!settings.hydro.password,
               hasCookie: !!settings.hydro.cookie,
             },
+            cloudflare: cloudflaredStatus(),
           },
           envLocked: {
             ai: !!(env.YOHO_MODEL_ENDPOINT || env.YOHO_MODEL_NAME || env.YOHO_MODEL_KEY),
@@ -1973,6 +2038,24 @@ export function createApp(options = {}) {
         if (typeof body.cookie === 'string' && body.cookie.trim()) setSetting(db, 'hydro.cookie', body.cookie.trim().slice(0, 8000));
         if (body.clearCookie === true) setSetting(db, 'hydro.cookie', '');
         return { ok: true };
+      }
+      if (method === 'POST' && pathname === '/api/admin/cloudflare') {
+        const body = await readJson(req);
+        if (body.hostname !== undefined) {
+          const hostname = String(body.hostname || '').trim().toLowerCase().replace(/^https?:\/\//, '').split('/')[0];
+          if (hostname && !/^(?=.{1,253})(?!-)[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}$/.test(hostname)) fail(422, 'Cloudflare 域名格式无效，例如 oj.example.com（仅填写域名，不要带路径）');
+          setSetting(db, 'cloudflare.hostname', hostname);
+        }
+        if (typeof body.token === 'string' && body.token.trim()) setSetting(db, 'cloudflare.token', body.token.trim().slice(0, 4096));
+        if (body.clearToken === true) { stopCloudflareTunnel(); setSetting(db, 'cloudflare.token', ''); }
+        return { ok: true, cloudflare: cloudflaredStatus() };
+      }
+      if (method === 'POST' && pathname === '/api/admin/cloudflare/start') {
+        return { ok: true, cloudflare: startCloudflareTunnel() };
+      }
+      if (method === 'POST' && pathname === '/api/admin/cloudflare/stop') {
+        stopCloudflareTunnel();
+        return { ok: true, cloudflare: cloudflaredStatus() };
       }
       if (method === 'POST' && pathname === '/api/admin/luogu/import') {
         return await importLuoguBatch(user, await readJson(req, 1024 * 1024));
@@ -2138,7 +2221,10 @@ export function createApp(options = {}) {
     }
   }
 
-  return { db, dataDir, handle, runSchedulerOnce, getSettings, judgeContest, importFromZipBuffer };
+  return {
+    db, dataDir, handle, runSchedulerOnce, getSettings, judgeContest, importFromZipBuffer,
+    startCloudflareTunnel, stopCloudflareTunnel, cloudflaredStatus,
+  };
 }
 
 const startedByPm2 = process.env.pm_id !== undefined || process.env.PM2_JSON_PROCESSING === 'true';

@@ -638,3 +638,44 @@ test('LaTeX 公式离线渲染与 AI 批量打标签/难度', async () => {
     await close(server); await close(aiServer); app.db.close(); fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('Cloudflare Tunnel 配置与启停接口', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yoho-cf-'));
+  const fakeJs = path.join(root, 'fake-cloudflared.mjs');
+  fs.writeFileSync(fakeJs, 'console.log("cloudflared fake running"); setInterval(() => {}, 1000);\n');
+  const fake = process.execPath;
+  const app = createApp({
+    dir: path.join(root, 'data'), env: {}, cloudflaredBin: fake, cloudflaredArgs: [fakeJs], cloudflareAutoStart: true,
+    now: () => Date.parse('2026-12-28T10:00:00+08:00'),
+  });
+  const server = http.createServer(app.handle);
+  const base = await listen(server);
+  const admin = makeClient(base);
+  try {
+    let r = await admin.call('/api/setup', { method: 'POST', body: { name: 'admin', password: 'correct-horse-battery' } });
+    admin.setSession(r.data);
+    r = await admin.call('/api/admin/cloudflare', { method: 'POST', body: { hostname: 'https://oj.example.com/path', token: 'cf-secret-token' } });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.equal(r.data.cloudflare.hostname, 'oj.example.com');
+    assert.equal(JSON.stringify(r.data).includes('cf-secret-token'), false);
+    r = await admin.call('/api/admin/cloudflare', { method: 'POST', body: { hostname: 'bad domain' } });
+    assert.equal(r.status, 422);
+    r = await admin.call('/api/admin/cloudflare/start', { method: 'POST', body: {} });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.equal(r.data.cloudflare.running, true);
+    assert.ok(r.data.cloudflare.pid > 0);
+    r = await admin.call('/api/admin');
+    assert.equal(r.data.settings.cloudflare.hostname, 'oj.example.com');
+    assert.equal(r.data.settings.cloudflare.hasToken, true);
+    assert.equal(JSON.stringify(r.data).includes('cf-secret-token'), false);
+    assert.equal(r.data.settings.cloudflare.running, true);
+    r = await admin.call('/api/admin/cloudflare/stop', { method: 'POST', body: {} });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.equal(r.data.cloudflare.running, false);
+    r = await admin.call('/api/admin/cloudflare', { method: 'POST', body: { clearToken: true } });
+    assert.equal(r.data.cloudflare.hasToken, false);
+  } finally {
+    app.stopCloudflareTunnel();
+    await close(server); app.db.close(); fs.rmSync(root, { recursive: true, force: true });
+  }
+});
