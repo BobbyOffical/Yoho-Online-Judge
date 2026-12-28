@@ -10,7 +10,7 @@ export function judgeConfigured(settings) {
   return !!settings?.judge?.url;
 }
 
-export async function requestJudge(settings, { submission, problem, packagePath, fs, timeoutMs = 120000 }) {
+export async function requestJudge(settings, { submission, problem, packagePath, fs, stdio = false, timeoutMs = 120000 }) {
   if (!judgeConfigured(settings)) throw new Error('503: 尚未配置评测服务（YOHO_JUDGE_URL）');
   const url = new URL(settings.judge.url);
   const local = ['127.0.0.1', 'localhost', '::1'].includes(url.hostname);
@@ -32,6 +32,7 @@ export async function requestJudge(settings, { submission, problem, packagePath,
         code: submission.code,
         pid: problem.pid,
         packageBase64,
+        ioMode: stdio ? 'stdio' : 'default',
       }),
       redirect: 'error',
       signal: AbortSignal.timeout(timeoutMs),
