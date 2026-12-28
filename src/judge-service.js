@@ -74,7 +74,7 @@ export function languageConfig(lang) {
 }
 
 // ---- grading -------------------------------------------------------------
-export async function grade({ language, code, packageBase64 }) {
+export async function grade({ language, code, packageBase64, ioMode = 'default' }) {
   if (typeof code !== 'string' || !code.trim() || code.length > 512 * 1024) throw new Error('代码为空或超过 512 KiB');
   const lang = languageConfig(language);
   fs.mkdirSync(WORK_ROOT, { recursive: true });
@@ -94,6 +94,9 @@ export async function grade({ language, code, packageBase64 }) {
     if (!Array.isArray(spec.cases) || spec.cases.length === 0) throw new Error('题包没有测试数据');
     if (spec.type !== 'default' || spec.checkerType !== 'default') throw new Error('仅支持默认比较器');
     const testDir = path.join(pkg.root, 'testdata');
+    // Library practice always uses standard IO. A CSP contest keeps the
+    // problem's configured filename so it runs in official-style file IO mode.
+    const fileIo = ioMode === 'stdio' ? null : spec.filename;
     
 
     // 1) compile inside go-judge
@@ -132,13 +135,11 @@ export async function grade({ language, code, packageBase64 }) {
       const input = fs.readFileSync(path.join(testDir, c.input));
       const args = lang.run.slice();
       // File IO conventions: filename given in config.yaml; program reads/writes in current directory.
-      if (spec.filename) args.push('--'); // some programs ignore extra args; C++ main(argc) ignores too. Keep args unchanged actually.
-      if (spec.filename) args.pop();
       const copyIn = { [lang.target]: { fileId: exeId }, stdin: { content: input.toString('utf8') } };
       const outputs = ['stdout'];
-      if (spec.filename) {
-        copyIn[spec.filename + '.in'] = { content: input.toString('utf8') };
-        outputs.push(spec.filename + '.out');
+      if (fileIo) {
+        copyIn[fileIo + '.in'] = { content: input.toString('utf8') };
+        outputs.push(fileIo + '.out');
       }
       for (const extra of spec.userExtra || []) {
         const p = path.join(testDir, extra);
@@ -169,11 +170,11 @@ export async function grade({ language, code, packageBase64 }) {
       if (status === 'accepted' && memory > memoryMB * 1024) status = 'memory_limit_exceeded';
       if (status === 'accepted') {
         const expected = fs.readFileSync(path.join(testDir, c.output));
-        const actualId = run.fileIds?.[spec.filename ? spec.filename + '.out' : 'stdout'];
+        const actualId = run.fileIds?.[fileIo ? fileIo + '.out' : 'stdout'];
         let actual = Buffer.alloc(0);
         if (actualId) { try { actual = await fetchFile(actualId); } catch { actual = Buffer.alloc(0); } }
         if (!actualId) {
-          const captured = run.files?.stdout || run.files?.[spec.filename ? spec.filename + '.out' : 'stdout'] || '';
+          const captured = run.files?.stdout || run.files?.[fileIo ? fileIo + '.out' : 'stdout'] || '';
           actual = Buffer.from(captured, 'utf8');
         }
         const norm = (b) => b.toString('utf8').replace(/\r\n?/g, '\n').split('\n').map((l) => l.replace(/[ \t]+$/, '')).join('\n').replace(/\n+$/, '');

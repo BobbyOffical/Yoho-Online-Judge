@@ -69,7 +69,7 @@ export function yaml(text) {
   if(lines[0].n!==0)archiveError('YAML 根缩进无效');const [v,i]=node(0,0);if(i!==lines.length)archiveError('YAML 缩进或结构无效');return v;
 }
 export function duration(v,fallback) { if(v==null)return fallback;const m=String(v).match(/^(\d+(\.\d+)?)(s|ms)?$/);if(!m)archiveError('无效时限');return Math.max(1,m[3]==='ms'?Number(m[1]):Number(m[1])*1000); }
-export function memory(v,fallback) { if(v==null)return fallback;const m=String(v).match(/^(\d+(\.\d+)?)([kmg]b?)?$/i);if(!m)archiveError('无效内存限制');const k=(m[3]||'m')[0].toLowerCase();return Math.floor(Number(m[1])*(k==='k'?1:1024)); }
+export function memory(v,fallback) { if(v==null)return fallback;const m=String(v).match(/^(\d+(\.\d+)?)([kmg]b?)?$/i);if(!m)archiveError('无效内存限制');const k=(m[3]||'m')[0].toLowerCase();const mult=k==='k'?1/1024:k==='g'?1024:1;return Math.max(1,Math.floor(Number(m[1])*mult)); }
 function safeAttached(v) {return typeof v==='string'&&v&&!/^[\\/]/.test(v)&&!v.includes(':')&&!v.includes('\0')&&!v.split(/[\\/]/).some(p=>p==='..'||p==='.');}
 export function readPackage(dir) {
   let root;try{root=packageFiles(dir);}catch(e){throw new Error('archive: '+e.message);}

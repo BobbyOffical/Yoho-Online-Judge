@@ -127,6 +127,25 @@ export function createApp(options = {}) {
   fs.mkdirSync(path.join(dataDir, 'attachments'), { recursive: true, mode: 0o700 });
   const db = sqlite(path.join(dataDir, 'yoho.sqlite'));
   seed(db);
+  // Earlier parser versions accidentally multiplied m/MB limits by 1024.
+  // Repair those stored specs once on startup; new packages use the fixed parser.
+  for (const row of db.prepare('SELECT id,spec FROM problems').all()) {
+    const spec = decodeJson(row.spec);
+    let changed = false;
+    const fix = (obj) => {
+      if (obj && Number(obj.memoryMb) > 1024) {
+        obj.memoryMb = Math.max(1, Math.round(Number(obj.memoryMb) / 1024));
+        changed = true;
+      }
+    };
+    fix(spec);
+    for (const c of spec.cases || []) fix(c);
+    for (const s of spec.subtasks || []) {
+      fix(s);
+      for (const c of s.cases || []) fix(c);
+    }
+    if (changed) db.prepare('UPDATE problems SET spec=? WHERE id=?').run(json(spec), row.id);
+  }
   const nowFn = () => (options.now ? options.now() : nowMs());
 
   function getSettings() {
@@ -739,13 +758,15 @@ export function createApp(options = {}) {
     let result;
     try {
       const problemSpec = decodeJson(problem.spec);
+      const contest = sub.contest ? db.prepare('SELECT format FROM contests WHERE id=?').get(sub.contest) : null;
+      const stdio = contest?.format !== 'csp';
       const god = problemSpec.type === 'remote_judge'
         ? await requestHydroJudge(cfg.hydro, sub, problem, {
           fetchImpl: options.fetchImpl || fetch,
           pollIntervalMs: options.hydroPollMs ?? 700,
           pollTimeoutMs: options.hydroPollTimeoutMs ?? 90000,
         })
-        : await requestJudge(cfg, { submission: sub, problem, packagePath: problem.package_path, fs });
+        : await requestJudge(cfg, { submission: sub, problem, packagePath: problem.package_path, fs, stdio });
       result = {
         verdict: god.verdict, score: god.score,
         detailed: json({ cases: god.cases, message: god.message, hydro: god.hydro || null }),
