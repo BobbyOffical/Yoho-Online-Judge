@@ -73,7 +73,7 @@ function select(options, value) {
 }
 function toast(text, bad = false) {
   const t = el('div', { class: 'notice' + (bad ? ' error' : ''), style: 'margin-bottom:8px;background:var(--raise)' }, text);
-  el('#toast').appendChild(t);
+  $('#toast').appendChild(t);
   setTimeout(() => t.remove(), bad ? 6000 : 3500);
 }
 function fmt(ts) {
