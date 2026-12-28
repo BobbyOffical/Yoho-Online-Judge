@@ -118,6 +118,10 @@ pm2 save
 
 脚本只停止这三个 Yoho 进程，不会动 Hydro 或 MongoDB；随后由 PM2 启动并注册 systemd 开机恢复。`pm2 restart all --update-env` 会同时重启 Hydro、Yoho Web、judge-service 和 go-judge，因此 GitHub Actions 自动部署会加载新代码。Hydro OJ（`hydrooj-yoho`）单独由 PM2 管理；服务器部署后应确认 `http://127.0.0.1:3000/api/public/health`、`http://127.0.0.1:5051/health` 和 `http://127.0.0.1:8888/`。
 
+### Cloudflare Tunnel 绑定域名
+
+Yoho 管理台有“Cloudflare Tunnel 公网入口”卡片：填写你绑定到 Cloudflare 的域名（如 `oj.example.com`，只填域名）和 Cloudflare Zero Trust → Networks → Tunnels 里的 Tunnel Token，点“保存并启动 Tunnel”。Yoho 会在服务器运行 `cloudflared --no-autoupdate tunnel --token=<token> run`，Cloudflare 控制台的 Public Hostname 需把该域名指向 `http://localhost:3000`（或 `http://127.0.0.1:3000`）。Token 只保存在服务器 SQLite，不会在前端回显；卡片可显示运行状态和日志，并可启动/停止/清除 Token。服务器需先安装 `/usr/local/bin/cloudflared`（可从 Cloudflare 官方 deferred 下载）；保留现有 HTTPS 反向代理也不影响 Tunnel。
+
 ### 备份与恢复
 
 安装每日 03:30（北京时间，systemd `Persistent=true`）备份定时器：
