@@ -761,6 +761,7 @@ async function renderContests() {
       el('div', { class: 'actions' },
         pill(c.format.toUpperCase()), pill(c.status === 'running' ? '进行中' : c.status === 'planned' ? '未开始' : '已结束', c.status === 'running' ? 'ready' : ''),
         c.auto ? pill('自动排赛草稿') : null, c.collector ? pill('CSP 文件收卷') : null,
+        c.maxAttempts ? pill(`每题限 ${c.maxAttempts} 次`) : null,
         c.problemVisibility === 'after_end' ? pill('结束前隐藏题', 'warn') : c.problemVisibility === 'contestants' ? pill('仅参赛者', 'warn') : null,
         c.published ? pill('已发布', 'ready') : pill('草稿', 'warn')))));
   }
@@ -780,6 +781,7 @@ function contestDialog(existing = null) {
   const start = input({ type: 'datetime-local', value: toLocalInput(existing?.start || Date.now() + 5 * 60000) });
   const duration = input({ type: 'number', value: Math.max(5, Math.round(((existing?.end || Date.now() + 65 * 60000) - (existing?.start || Date.now() + 5 * 60000)) / 60000)) });
   const freezeMin = input({ type: 'number', placeholder: '留空表示不封榜', value: existing?.freeze != null ? Math.round((existing.end - existing.freeze) / 60000) : '' });
+  const maxAttempts = input({ type: 'number', min: 1, max: 1000, placeholder: '留空表示不限次数', value: existing?.maxAttempts ?? '' });
   const initialUids = existing ? (existing.problems || []).map((p) => p.pid || p.id).join(' ') : '';
   const problemUid = input({ id: 'contestProblemUids', list: 'problemUidOptions', value: initialUids, placeholder: '输入题目 UID，例如 P1001 P1002（空格/逗号/换行分隔）' });
   const datalist = el('datalist', { id: 'problemUidOptions' },
@@ -807,6 +809,7 @@ function contestDialog(existing = null) {
         collector: format.value === 'csp' ? collector.checked : false,
         problemUids: uids.map((uid) => ({ uid, points: initialPoints.get(uid) ?? 100 })),
         problemVisibility: visibility.value,
+        maxAttempts: maxAttempts.value === '' ? null : Number(maxAttempts.value),
       };
       let result;
       if (existing) result = await api(`/api/contests/${existing.id}/configure`, { method: 'POST', body });
@@ -817,7 +820,7 @@ function contestDialog(existing = null) {
   });
   openModal(existing ? '配置自动模拟赛' : '创建比赛', el('div', {},
     field('标题', title), el('div', { class: 'form-row' }, field('赛制', format), field('开始时间（本机时区）', start)),
-    el('div', { class: 'form-row' }, field('时长（分钟）', duration), field('封榜距结束（分钟）', freezeMin)),
+    el('div', { class: 'form-row three' }, field('时长（分钟）', duration), field('封榜距结束（分钟）', freezeMin), field('每题最大提交次数（留空不限）', maxAttempts)),
     el('label', { class: 'field inline' }, publish, '发布并允许提交'),
     el('label', { class: 'field inline' }, collector, 'CSP：使用本地文件夹收卷（赛前把题目配置为文件 IO）'),
     field('题目 UID（必填，已发布题目；可输入题号或内部 UID）', problemUid), datalist,
