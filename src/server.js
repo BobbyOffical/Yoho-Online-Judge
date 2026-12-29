@@ -158,7 +158,8 @@ export function createApp(options = {}) {
   let cloudflaredLog = '';
   let cloudflaredError = '';
   const cloudflaredBin = options.cloudflaredBin || process.env.YOHO_CLOUDFLARED_BIN || '/usr/local/bin/cloudflared';
-  const cloudflaredArgs = options.cloudflaredArgs || (process.platform === 'win32' ? [] : ['--no-autoupdate', 'tunnel', '--token=' + getSettings().cloudflare.token, 'run']);
+  // cloudflared expects run options after the `run` subcommand: `tunnel --no-autoupdate run --token=...`.
+  const cloudflaredArgs = options.cloudflaredArgs || (process.platform === 'win32' ? [] : ['tunnel', '--no-autoupdate', 'run', '--token=' + getSettings().cloudflare.token]);
   function cloudflaredStatus() {
     let hostname = '', hasToken = false;
     try { hostname = setting(db, 'cloudflare.hostname', '') || ''; hasToken = !!setting(db, 'cloudflare.token', ''); } catch {}
@@ -190,9 +191,7 @@ export function createApp(options = {}) {
       } else {
         spawnOptions.detached = true;
         cloudflaredChild = spawn(cloudflaredBin, [
-          '--no-autoupdate', 'tunnel',
-          '--token=' + cfg.token,
-          'run',
+          'tunnel', '--no-autoupdate', 'run', '--token=' + cfg.token,
         ], spawnOptions);
       }
       cloudflaredChild.stdout.on('data', (chunk) => { cloudflaredLog = (cloudflaredLog + chunk.toString()).slice(-6000); });
