@@ -114,7 +114,10 @@ test('Hydro 题包合集、UID 组题、远程提交轮询与结束后统一评�
   const base = await listen(server);
   const admin = makeClient(base);
   try {
-    let r = await admin.call('/api/setup', { method: 'POST', body: { name: 'admin', password: 'correct-horse-battery' } });
+    let const katexModule = await fetch(base + '/vendor/katex/katex.min.mjs');
+    assert.equal(katexModule.status, 200);
+    assert.match(katexModule.headers.get('content-type') || '', /^text\/javascript/);
+    r = await admin.call('/api/setup', { method: 'POST', body: { name: 'admin', password: 'correct-horse-battery' } });
     assert.equal(r.status, 200); admin.setSession(r.data);
 
     // 多题合集 + 远程题 + 目录条目 + YAML 转义标题
