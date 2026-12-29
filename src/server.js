@@ -155,7 +155,7 @@ export function createApp(options = {}) {
   let cloudflaredError = '';
   const cloudflaredBin = options.cloudflaredBin || process.env.YOHO_CLOUDFLARED_BIN || '/usr/local/bin/cloudflared';
   // cloudflared expects run options after the `run` subcommand: `tunnel --no-autoupdate run --token=...`.
-  const cloudflaredArgs = options.cloudflaredArgs || (process.platform === 'win32' ? [] : ['tunnel', '--no-autoupdate', 'run', '--token=' + getSettings().cloudflare.token]);
+  const cloudflaredArgs = options.cloudflaredArgs || (process.platform === 'win32' ? [] : null);
   function cloudflaredStatus() {
     let hostname = '', hasToken = false;
     try { hostname = setting(db, 'cloudflare.hostname', '') || ''; hasToken = !!setting(db, 'cloudflare.token', ''); } catch {}
@@ -200,13 +200,6 @@ export function createApp(options = {}) {
     }
     return cloudflaredStatus();
   }
-  if (options.cloudflareAutoStart !== false) {
-    const cf = getSettings().cloudflare;
-    if (cf.hostname && cf.token && fs.existsSync(cloudflaredBin)) {
-      try { startCloudflareTunnel(); } catch (error) { cloudflaredError = String(error?.message || error); }
-    }
-  }
-
   function getSettings() {
     const raw = setting(db, 'agent', {}) || {};
     return {
@@ -226,6 +219,10 @@ export function createApp(options = {}) {
         password: env.YOHO_HYDRO_PASSWORD || setting(db, 'hydro.password', ''),
         cookie: env.YOHO_HYDRO_COOKIE || setting(db, 'hydro.cookie', ''),
       },
+      cloudflare: {
+        hostname: env.YOHO_CF_HOSTNAME || setting(db, 'cloudflare.hostname', ''),
+        token: env.YOHO_CF_TUNNEL_TOKEN || setting(db, 'cloudflare.token', ''),
+      },
       agent: {
         enabled: env.YOHO_AGENT_ENABLED === '1' || raw.enabled === true,
         autoApprove: env.YOHO_AGENT_AUTO_APPROVE === '1' || raw.autoApprove === true,
@@ -236,6 +233,13 @@ export function createApp(options = {}) {
         feedLicense: raw.feedLicense || '',
       },
     };
+  }
+
+  if (options.cloudflareAutoStart !== false) {
+    const cf = getSettings().cloudflare;
+    if (cf.hostname && cf.token && fs.existsSync(cloudflaredBin)) {
+      try { startCloudflareTunnel(); } catch (error) { cloudflaredError = String(error?.message || error); }
+    }
   }
 
   function getGraph(uidValue) {
