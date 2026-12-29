@@ -148,6 +148,65 @@ export function createApp(options = {}) {
   }
   const nowFn = () => (options.now ? options.now() : nowMs());
 
+  // Cloudflare Tunnel supervisor: spawns `cloudflared tunnel run` with the stored
+  // token and hostname when configured. Secrets stay in SQLite and are never echoed.
+  let cloudflaredChild = null;
+  let cloudflaredLog = '';
+  let cloudflaredError = '';
+  const cloudflaredBin = options.cloudflaredBin || process.env.YOHO_CLOUDFLARED_BIN || '/usr/local/bin/cloudflared';
+  // cloudflared expects run options after the `run` subcommand: `tunnel --no-autoupdate run --token=...`.
+  const cloudflaredArgs = options.cloudflaredArgs || (process.platform === 'win32' ? [] : ['tunnel', '--no-autoupdate', 'run', '--token=' + getSettings().cloudflare.token]);
+  function cloudflaredStatus() {
+    let hostname = '', hasToken = false;
+    try { hostname = setting(db, 'cloudflare.hostname', '') || ''; hasToken = !!setting(db, 'cloudflare.token', ''); } catch {}
+    return {
+      hostname, hasToken, running: !!cloudflaredChild && cloudflaredChild.exitCode === null,
+      pid: cloudflaredChild && cloudflaredChild.exitCode === null ? cloudflaredChild.pid : null,
+      log: cloudflaredLog.slice(-2000), error: cloudflaredError.slice(-1000),
+    };
+  }
+  function stopCloudflareTunnel() {
+    if (cloudflaredChild && cloudflaredChild.exitCode === null) {
+      try { cloudflaredChild.kill('SIGTERM'); } catch {}
+      const child = cloudflaredChild;
+      setTimeout(() => { try { if (child.exitCode === null) child.kill('SIGKILL'); } catch {} }, 3000).unref?.();
+    }
+    cloudflaredChild = null;
+  }
+  function startCloudflareTunnel() {
+    const cfg = getSettings().cloudflare;
+    if (!cfg.hostname || !cfg.token) fail(409, '请先填写 Cloudflare 域名和 Tunnel Token');
+    stopCloudflareTunnel();
+    cloudflaredLog = ''; cloudflaredError = '';
+    try {
+      const spawnOptions = { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, TUNNEL_TOKEN: cfg.token } };
+      if (options.cloudflaredArgs) {
+        cloudflaredChild = spawn(cloudflaredBin, options.cloudflaredArgs, spawnOptions);
+      } else if (process.platform === 'win32') {
+        cloudflaredChild = spawn(cloudflaredBin, [], spawnOptions);
+      } else {
+        spawnOptions.detached = true;
+        cloudflaredChild = spawn(cloudflaredBin, [
+          'tunnel', '--no-autoupdate', 'run', '--token=' + cfg.token,
+        ], spawnOptions);
+      }
+      cloudflaredChild.stdout.on('data', (chunk) => { cloudflaredLog = (cloudflaredLog + chunk.toString()).slice(-6000); });
+      cloudflaredChild.stderr.on('data', (chunk) => { cloudflaredLog = (cloudflaredLog + chunk.toString()).slice(-6000); });
+      cloudflaredChild.on('error', (error) => { cloudflaredError = String(error?.message || error); });
+      cloudflaredChild.on('exit', (code) => { if (code !== 0) cloudflaredError = 'cloudflared 已退出（code ' + code + '）'; });
+    } catch (error) {
+      cloudflaredError = String(error?.message || error);
+      fail(500, '无法启动 cloudflared：' + cloudflaredError);
+    }
+    return cloudflaredStatus();
+  }
+  if (options.cloudflareAutoStart !== false) {
+    const cf = getSettings().cloudflare;
+    if (cf.hostname && cf.token && fs.existsSync(cloudflaredBin)) {
+      try { startCloudflareTunnel(); } catch (error) { cloudflaredError = String(error?.message || error); }
+    }
+  }
+
   function getSettings() {
     const raw = setting(db, 'agent', {}) || {};
     return {
