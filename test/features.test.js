@@ -12,7 +12,12 @@ import { expandLuoguUids } from '../src/luogu.js';
 function listen(server) {
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(`http://127.0.0.1:${server.address().port}`)));
 }
-function close(server) { return new Promise((resolve) => server.close(() => resolve())); }
+function close(server) {
+  return new Promise((resolve) => {
+    server.close(() => resolve());
+    server.closeAllConnections?.();
+  });
+}
 const enc = (s) => Buffer.from(s, 'utf8');
 
 function remoteBundle() {
@@ -114,10 +119,10 @@ test('Hydro 题包合集、UID 组题、远程提交轮询与结束后统一评�
   const base = await listen(server);
   const admin = makeClient(base);
   try {
-    let const katexModule = await fetch(base + '/vendor/katex/katex.min.mjs');
+    const katexModule = await fetch(base + '/vendor/katex/katex.min.mjs');
     assert.equal(katexModule.status, 200);
     assert.match(katexModule.headers.get('content-type') || '', /^text\/javascript/);
-    r = await admin.call('/api/setup', { method: 'POST', body: { name: 'admin', password: 'correct-horse-battery' } });
+    let r = await admin.call('/api/setup', { method: 'POST', body: { name: 'admin', password: 'correct-horse-battery' } });
     assert.equal(r.status, 200); admin.setSession(r.data);
 
     // 多题合集 + 远程题 + 目录条目 + YAML 转义标题
